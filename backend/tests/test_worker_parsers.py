@@ -10,6 +10,8 @@ from worker.tasks import (
     fail_asset,
     failure_details,
     inspect_supported_bundle,
+    import_directory_tag_bundle,
+    directory_tag_mapping,
     process_asset,
     sha256_file,
     sha256_object,
@@ -159,6 +161,160 @@ def test_plain_archive_is_not_a_cvat_import_candidate(tmp_path):
     with zipfile.ZipFile(package, "w") as archive:
         archive.writestr("documents/readme.txt", "ordinary archive")
     assert cvat_yolo_pairs(package) == []
+
+
+def test_detect_directory_tag_images_without_annotation_files(tmp_path):
+    package = tmp_path / "classified.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("客户甲/圆形/出脚/a.png", b"image-a")
+        archive.writestr("客户乙/矩形/未出脚/b.jpg", b"image-b")
+    manifest = inspect_supported_bundle(package)
+    assert manifest["format"] == "目录标签"
+    assert manifest["directory_entries"] == {
+        "客户甲/圆形/出脚/a.png": ("客户甲", "圆形", "出脚"),
+        "客户乙/矩形/未出脚/b.jpg": ("客户乙", "矩形", "未出脚"),
+    }
+
+
+@pytest.mark.parametrize("entry", ["a.png", "客户甲/../a.png", "客户甲/圆形/出脚/多一层/a.png"])
+def test_reject_invalid_directory_tag_paths(tmp_path, entry):
+    package = tmp_path / "invalid.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("客户甲/圆形/出脚/valid.png", b"image")
+        archive.writestr(entry, b"image")
+    with pytest.raises(ValueError, match="目录层级或路径"):
+        inspect_supported_bundle(package)
+
+
+def test_directory_tag_values_must_exist_and_map_unambiguously(monkeypatch):
+    class Definitions:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def find(self, *_args):
+            return self.rows
+
+    from worker import tasks
+
+    entries = {"客户甲/圆形/出脚/a.png": ("客户甲", "圆形", "出脚")}
+    rows = [
+        {"key": "customer", "name": "客户", "values": ["客户甲"]},
+        {"key": "shape", "name": "形状", "values": ["圆形"]},
+        {"key": "defect", "name": "缺陷类型", "values": ["出脚"]},
+    ]
+    monkeypatch.setattr(tasks, "database", type("Database", (), {"tag_definitions": Definitions(rows)})())
+    assert directory_tag_mapping(entries) == {"客户甲": "customer", "圆形": "shape", "出脚": "defect"}
+    rows.pop()
+    with pytest.raises(ValueError, match="出脚"):
+        directory_tag_mapping(entries)
+    rows.append({"key": "defect", "name": "缺陷类型", "values": ["出脚"]})
+    rows.append({"key": "scene", "name": "场景", "values": ["出脚"]})
+    with pytest.raises(ValueError, match="同时属于多个标签"):
+        directory_tag_mapping(entries)
+
+
+def test_directory_import_attaches_each_level_to_image(monkeypatch, tmp_path):
+    from worker import tasks
+
+    package = tmp_path / "classified.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("客户甲/圆形/出脚/a.png", b"image-a")
+        archive.writestr("客户甲/圆形/未出脚/b.png", b"image-b")
+    definitions = [
+        {"key": "customer", "name": "客户", "values": ["客户甲"]},
+        {"key": "shape", "name": "形状", "values": ["圆形"]},
+        {"key": "defect", "name": "缺陷类型", "values": ["出脚", "未出脚"]},
+    ]
+    inserted = []
+    stored = []
+
+    class Collection:
+        def __init__(self, rows=None):
+            self.rows = rows or []
+
+        def find(self, *_args):
+            return self.rows
+
+        def insert_one(self, item):
+            inserted.append(item)
+
+    class Storage:
+        def put_object(self, _bucket, key, _stream, _size, **_kwargs):
+            stored.append(key)
+
+        def remove_object(self, _bucket, key):
+            stored.remove(key)
+
+    monkeypatch.setattr(tasks, "database", type("Database", (), {
+        "tag_definitions": Collection(definitions), "assets": Collection(),
+    })())
+    monkeypatch.setattr(tasks, "storage", Storage())
+    monkeypatch.setattr(tasks, "image_metadata", lambda _path, image_id: ({"width": 1, "height": 1}, f"previews/{image_id}.jpg"))
+    monkeypatch.setattr(tasks, "WORKER_TEMP_DIR", tmp_path)
+    result = import_directory_tag_bundle(package, {"id": "bundle", "created_by": "user", "tags": {"source": ["生产数据"]}},
+                                         inspect_supported_bundle(package)["directory_entries"])
+    assert result["image_count"] == result["tagged_image_count"] == 2
+    assert result["annotation_count"] == result["relation_count"] == 0
+    assert [item["tags"] for item in inserted] == [
+        {"source": ["生产数据"], "customer": ["客户甲"], "shape": ["圆形"], "defect": ["出脚"]},
+        {"source": ["生产数据"], "customer": ["客户甲"], "shape": ["圆形"], "defect": ["未出脚"]},
+    ]
+    assert len(stored) == 2
+
+
+def test_directory_import_rolls_back_previous_images_on_failure(monkeypatch, tmp_path):
+    from worker import tasks
+
+    package = tmp_path / "classified.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("客户甲/a.png", b"image-a")
+        archive.writestr("客户甲/b.png", b"image-b")
+    inserted = []
+    stored = set()
+
+    class Assets:
+        def insert_one(self, item):
+            inserted.append(item)
+
+        def find(self, *_args):
+            return list(inserted)
+
+        def delete_many(self, *_args):
+            inserted.clear()
+
+    class Storage:
+        def put_object(self, _bucket, key, *_args, **_kwargs):
+            stored.add(key)
+
+        def remove_object(self, _bucket, key):
+            stored.discard(key)
+
+    class Relations:
+        def delete_many(self, *_args):
+            pass
+
+    monkeypatch.setattr(tasks, "database", type("Database", (), {
+        "tag_definitions": type("Definitions", (), {"find": lambda self, *_args: [
+            {"key": "customer", "name": "客户", "values": ["客户甲"]},
+        ]})(),
+        "assets": Assets(), "relations": Relations(),
+    })())
+    monkeypatch.setattr(tasks, "storage", Storage())
+    monkeypatch.setattr(tasks, "WORKER_TEMP_DIR", tmp_path)
+    calls = []
+
+    def metadata(_path, image_id):
+        calls.append(image_id)
+        if len(calls) == 2:
+            raise ValueError("图片内容无效")
+        return {"width": 1, "height": 1}, f"previews/{image_id}.jpg"
+
+    monkeypatch.setattr(tasks, "image_metadata", metadata)
+    with pytest.raises(ValueError, match="图片内容无效"):
+        import_directory_tag_bundle(package, {"id": "bundle", "created_by": "user"},
+                                    inspect_supported_bundle(package)["directory_entries"])
+    assert not inserted
+    assert not stored
 
 
 @pytest.mark.parametrize(

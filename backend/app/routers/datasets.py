@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import re
+from collections import defaultdict
 from contextlib import suppress
 from functools import wraps
 from datetime import timedelta
@@ -21,6 +22,7 @@ from ..dataset_versioning import (
     cursor_batches,
 )
 from ..dataset_splits import SPLITS, SPLIT_LABELS, allocation_preview, split_of
+from ..dataset_summary import current_member_totals
 from ..dependencies import (
     DatasetCreateEditUser, DatasetDeleteUser, DatasetExportUser, DatasetMembersUser,
     DatasetModelUser, DatasetReadUser, DatasetVersionPublishUser,
@@ -36,6 +38,7 @@ from ..schemas import (
     DatasetPublishRequest,
     DatasetSplitUpdate,
     DatasetAutoSplitRequest,
+    DatasetTagSplitRequest,
     DatasetRestoreRequest,
     DatasetUpdate,
 )
@@ -326,26 +329,25 @@ async def _publication_quality(dataset_id: str) -> tuple[dict[str, Any], list[di
 
 
 @router.get("/{dataset_id}/publication-quality")
-async def publication_quality(dataset_id: str, user: DatasetVersionPublishUser) -> dict[str, Any]:
-    await _get_dataset(dataset_id)
+async def publication_quality(
+    dataset_id: str,
+    user: DatasetVersionPublishUser,
+    issue_limit: int | None = Query(default=None, ge=1, le=500),
+) -> dict[str, Any]:
     report, _ = await _publication_quality(dataset_id)
-    return report
+    if issue_limit is None:
+        return report
+    return {
+        **report,
+        "issue_counts": {key: len(items) for key, items in report["issues"].items()},
+        "issues": {key: items[:issue_limit] for key, items in report["issues"].items()},
+    }
 
 
 async def _dataset_summary(dataset: dict[str, Any]) -> dict[str, Any]:
-    pipeline = [
-        {"$match": {"dataset_id": dataset["id"]}},
-        {"$lookup": {"from": "assets", "localField": "asset_id", "foreignField": "id", "as": "asset"}},
-        {"$unwind": "$asset"},
-        {"$match": {"asset.archived_at": None}},
-        {"$group": {"_id": "$asset.type", "count": {"$sum": 1}, "size": {"$sum": {"$ifNull": ["$asset.size", 0]}}}},
-    ]
-    counts: dict[str, int] = {}
-    total_size = 0
-    cursor = await db.dataset_memberships.aggregate(pipeline)
-    async for row in cursor:
-        counts[row["_id"]] = row["count"]
-        total_size += row["size"]
+    metrics = (await current_member_totals(db, [dataset["id"]]))[dataset["id"]]
+    counts = {asset_type: value["count"] for asset_type, value in metrics.items()}
+    total_size = sum(value["size"] for value in metrics.values())
     result = public_document(dataset) or {}
     result.pop("algorithms", None)
     result.setdefault("projects", [])
@@ -356,27 +358,16 @@ async def _dataset_summary(dataset: dict[str, Any]) -> dict[str, Any]:
 async def _dataset_summaries(datasets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not datasets:
         return []
-    counts: dict[str, dict[str, int]] = {item["id"]: {} for item in datasets}
-    sizes: dict[str, int] = {item["id"]: 0 for item in datasets}
-    pipeline = [
-        {"$match": {"dataset_id": {"$in": list(counts)}}},
-        {"$lookup": {"from": "assets", "localField": "asset_id", "foreignField": "id", "as": "asset"}},
-        {"$unwind": "$asset"},
-        {"$match": {"asset.archived_at": None}},
-        {"$group": {"_id": {"dataset_id": "$dataset_id", "type": "$asset.type"},
-                     "count": {"$sum": 1}, "size": {"$sum": {"$ifNull": ["$asset.size", 0]}}}},
-    ]
-    async for row in await db.dataset_memberships.aggregate(pipeline):
-        dataset_id = row["_id"]["dataset_id"]
-        counts[dataset_id][row["_id"]["type"]] = row["count"]
-        sizes[dataset_id] += row["size"]
+    totals = await current_member_totals(db, [item["id"] for item in datasets])
     result = []
     for item in datasets:
         summary = public_document(item) or {}
         summary.pop("algorithms", None)
         summary.setdefault("projects", [])
-        summary.update({"member_count": sum(counts[item["id"]].values()),
-                        "counts": counts[item["id"]], "total_size": sizes[item["id"]]})
+        metrics = totals[item["id"]]
+        counts = {asset_type: value["count"] for asset_type, value in metrics.items()}
+        summary.update({"member_count": sum(counts.values()),
+                        "counts": counts, "total_size": sum(value["size"] for value in metrics.values())})
         result.append(summary)
     return result
 
@@ -507,20 +498,29 @@ async def copy_dataset(dataset_id: str, body: DatasetCopyRequest, request: Reque
 @router.get("/{dataset_id}/tag-distribution")
 async def dataset_tag_distribution(dataset_id: str, user: DatasetReadUser) -> dict[str, Any]:
     await _get_dataset(dataset_id)
-    cursor = await db.dataset_memberships.aggregate([
-        {"$match": {"dataset_id": dataset_id}},
-        {"$lookup": {"from": "assets", "localField": "asset_id", "foreignField": "id", "as": "asset"}},
-        {"$unwind": "$asset"},
-        {"$match": {"asset.archived_at": None}},
-        {"$project": {"tags": {"$objectToArray": {"$ifNull": ["$asset.tags", {}]}}}},
-        {"$unwind": "$tags"},
-        {"$project": {"values": {"$cond": [{"$isArray": "$tags.v"}, "$tags.v", ["$tags.v"]]}}},
-        {"$unwind": "$values"},
-        {"$match": {"values": {"$nin": [None, ""]}}},
-        {"$group": {"_id": "$values", "count": {"$sum": 1}}},
-        {"$sort": {"count": -1, "_id": 1}},
-    ])
-    return {"items": [[row["_id"], row["count"]] async for row in cursor]}
+    totals: dict[str, int] = defaultdict(int)
+    group_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    memberships = db.dataset_memberships.find({"dataset_id": dataset_id}, {"asset_id": 1})
+
+    async for batch in cursor_batches(memberships, size=2000):
+        cursor = db.assets.find(
+            {"id": {"$in": [row["asset_id"] for row in batch]}, "archived_at": None}, {"_id": 0, "tags": 1},
+        )
+        async for asset in cursor:
+            for key, raw_values in (asset.get("tags") or {}).items():
+                for value in raw_values if isinstance(raw_values, list) else [raw_values]:
+                    if value is None or value == "":
+                        continue
+                    totals[value] += 1
+                    group_counts[key][value] += 1
+
+    def sort_items(items: list[list[Any]]) -> list[list[Any]]:
+        return sorted(items, key=lambda item: (-item[1], item[0]))
+    return {
+        "items": sort_items([[value, count] for value, count in totals.items()]),
+        "groups": [{"key": key, "items": sort_items([[value, count] for value, count in values.items()])}
+                   for key, values in sorted(group_counts.items())],
+    }
 
 
 @router.get("/{dataset_id}")
@@ -630,7 +630,7 @@ async def list_members(dataset_id: str, user: DatasetReadUser, page: int = Query
     if asset_type:
         clauses.append({"type": {"$in": asset_type}})
     if selected_splits:
-        clauses.append({"type": "image", "dataset_split": {"$in": sorted(selected_splits)}})
+        clauses.append({"type": "image"})
     if no_tags:
         clauses.append({"$or": [{"tags": {}}, {"tags": None}]})
     rules = []
@@ -641,25 +641,44 @@ async def list_members(dataset_id: str, user: DatasetReadUser, page: int = Query
         rules.append(asset_filter_clause(*parts))
     if rules:
         clauses.append({"$and" if match == "all" else "$or": rules})
-    pipeline = [
-        {"$match": {"dataset_id": dataset_id}},
-        {"$lookup": {"from": "assets", "localField": "asset_id", "foreignField": "id", "as": "asset"}},
-        {"$unwind": "$asset"},
-        {"$addFields": {"asset.dataset_split": {"$cond": [{"$eq": ["$asset.type", "image"]}, {"$ifNull": ["$split", "unassigned"]}, None]}}},
-        {"$replaceRoot": {"newRoot": "$asset"}},
-        {"$match": {"$and": clauses}},
-        {"$sort": {"created_at": -1, "id": 1}},
-
-    ]
+    membership_filter: dict[str, Any] = {"dataset_id": dataset_id}
     if selected_splits:
-        membership_splits = sorted(selected_splits | ({None} if "unassigned" in selected_splits else set()), key=lambda value: value or "")
-        pipeline.insert(1, {"$match": {"split": {"$in": membership_splits}}})
-    count_cursor = await db.dataset_memberships.aggregate([*pipeline, {"$count": "count"}])
-    counts = await count_cursor.to_list(length=1)
-    total = counts[0]["count"] if counts else 0
-    pipeline.extend([{ "$skip": (page - 1) * page_size}, {"$limit": page_size}])
-    cursor = await db.dataset_memberships.aggregate(pipeline)
-    asset_documents = await cursor.to_list(length=None)
+        membership_filter["split"] = {"$in": sorted(selected_splits | ({None} if "unassigned" in selected_splits else set()), key=lambda value: value or "")}
+    member_rows = await db.dataset_memberships.find(membership_filter, {"asset_id": 1}).limit(10001).to_list(length=10001)
+    member_ids = [row["asset_id"] for row in member_rows]
+    if not member_ids:
+        return {"items": [], "page": page, "page_size": page_size, "total": 0}
+    if len(member_ids) <= 10000:
+        asset_filter = {"$and": [{"id": {"$in": member_ids}}, *clauses]}
+        page_cursor = db.assets.find(asset_filter).sort([("created_at", -1), ("id", 1)]).skip((page - 1) * page_size).limit(page_size)
+        total, asset_documents = await asyncio.gather(
+            db.assets.count_documents(asset_filter), page_cursor.to_list(length=page_size),
+        )
+        if not ids_only and asset_documents:
+            split_rows = await db.dataset_memberships.find(
+                {"dataset_id": dataset_id, "asset_id": {"$in": [item["id"] for item in asset_documents]}},
+                {"asset_id": 1, "split": 1},
+            ).to_list(length=page_size)
+            page_splits = {item["asset_id"]: split_of(item) for item in split_rows}
+            for item in asset_documents:
+                item["dataset_split"] = page_splits.get(item["id"], "unassigned") if item.get("type") == "image" else None
+    else:
+        pipeline = [
+            {"$match": membership_filter},
+            {"$lookup": {"from": "assets", "localField": "asset_id", "foreignField": "id", "as": "asset"}},
+            {"$unwind": "$asset"},
+            {"$addFields": {"asset.dataset_split": {"$cond": [{"$eq": ["$asset.type", "image"]}, {"$ifNull": ["$split", "unassigned"]}, None]}}},
+            {"$replaceRoot": {"newRoot": "$asset"}},
+            {"$match": {"$and": [*clauses, *([{"dataset_split": {"$in": sorted(selected_splits)}}] if selected_splits else [])]}},
+            {"$facet": {"total": [{"$count": "count"}], "items": [
+                {"$sort": {"created_at": -1, "id": 1}},
+                {"$skip": (page - 1) * page_size}, {"$limit": page_size},
+            ]}},
+        ]
+        rows = await (await db.dataset_memberships.aggregate(pipeline)).to_list(length=1)
+        result = rows[0] if rows else {"total": [], "items": []}
+        total = result["total"][0]["count"] if result["total"] else 0
+        asset_documents = result["items"]
     if ids_only:
         return {"items": [{"id": item["id"], "type": item["type"]} for item in asset_documents], "page": page, "page_size": page_size, "total": total}
     assets: dict[str, dict[str, Any]] = {}
@@ -699,6 +718,61 @@ async def _split_images(dataset_id: str) -> list[dict[str, Any]]:
     assets = await db.assets.find({"id": {"$in": [row["asset_id"] for row in rows]}, "type": "image", "archived_at": None}, {"id": 1, "name": 1, "sha256": 1, "size": 1}).to_list(length=None)
     members = {row["asset_id"]: row for row in rows}
     return [{**asset, "split": split_of(members[asset["id"]])} for asset in assets]
+
+
+async def _tag_split_report(dataset_id: str, tag_key: str) -> dict[str, Any]:
+    dataset = await _get_dataset(dataset_id)
+    if dataset.get("classification_rule") != "custom":
+        raise AppError(400, "DATASET_TAG_SPLIT_RULE_INVALID", "仅自定义规则可按标签分类")
+    definition = await db.tag_definitions.find_one({"key": tag_key})
+    if not definition:
+        raise AppError(400, "DATASET_TAG_SPLIT_TAG_INVALID", "标签不存在")
+    images = await _split_images(dataset_id)
+    if images:
+        assets = await db.assets.find({"id": {"$in": [item["id"] for item in images]}}, {"id": 1, "tags": 1}).to_list(length=None)
+    else:
+        assets = []
+    tags_by_id = {item["id"]: item.get("tags") or {} for item in assets}
+    allowed = set(definition.get("values") or [])
+    categories = dict(dataset.get("custom_categories") or {})
+    name_to_key = {name.casefold(): key for key, name in categories.items()}
+    assignments: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    missing_count = 0
+    ambiguous_count = 0
+    invalid_count = 0
+    proposed: dict[str, str] = {}
+    for image in sorted(images, key=lambda item: item["id"]):
+        raw = tags_by_id.get(image["id"], {}).get(tag_key) or []
+        values = list(dict.fromkeys(raw if isinstance(raw, list) else [raw]))
+        if not values:
+            missing_count += 1
+            continue
+        if len(values) != 1:
+            ambiguous_count += 1
+            continue
+        value = values[0]
+        if not isinstance(value, str) or value not in allowed or not value.strip() or len(value.strip()) > 40 or value.strip() == "未划分":
+            invalid_count += 1
+            continue
+        name = value.strip()
+        key = name_to_key.get(name.casefold())
+        if key is None:
+            key = "custom_tag_" + hashlib.sha256(f"{dataset_id}:{tag_key}:{name}".encode()).hexdigest()[:24]
+            proposed[key] = name
+            name_to_key[name.casefold()] = key
+        assignments[image["id"]] = key
+        counts[key] = counts.get(key, 0) + 1
+    if len(categories) + len(proposed) > 30:
+        raise AppError(400, "DATASET_CATEGORY_LIMIT", "按标签分类后将超过 30 个分类")
+    evidence = {"dataset_id": dataset_id, "tag_key": tag_key, "definition_values": definition.get("values"),
+                "categories": categories, "images": sorted((item["id"], item["split"], tags_by_id.get(item["id"], {}).get(tag_key)) for item in images)}
+    token = hashlib.sha256(json.dumps(evidence, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+    changed = sum(assignments.get(item["id"]) not in (None, item["split"]) for item in images)
+    return {"tag_key": tag_key, "tag_name": definition.get("name") or tag_key, "categories": {**categories, **proposed},
+            "new_categories": proposed, "counts": counts, "assignments": assignments, "image_count": len(images),
+            "matched_count": len(assignments), "changed_count": changed, "missing_count": missing_count,
+            "ambiguous_count": ambiguous_count, "invalid_count": invalid_count, "token": token}
 
 
 @router.get("/{dataset_id}/split-stats")
@@ -750,6 +824,35 @@ async def preview_auto_split(dataset_id: str, body: DatasetAutoSplitRequest, use
     await _get_dataset(dataset_id)
     preview = await _auto_split_report(dataset_id, body)
     return {key: value for key, value in preview.items() if key != "assignments"}
+
+
+@router.post("/{dataset_id}/auto-split/by-tag/preview")
+async def preview_tag_split(dataset_id: str, body: DatasetTagSplitRequest, user: DatasetMembersUser) -> dict[str, Any]:
+    report = await _tag_split_report(dataset_id, body.tag_key)
+    return {key: value for key, value in report.items() if key != "assignments"}
+
+
+@router.post("/{dataset_id}/auto-split/by-tag")
+@serialize_dataset_write
+async def apply_tag_split(dataset_id: str, body: DatasetTagSplitRequest, request: Request, user: DatasetMembersUser) -> dict[str, Any]:
+    report = await _tag_split_report(dataset_id, body.tag_key)
+    if body.preview_token != report["token"]:
+        raise AppError(409, "DATASET_SPLIT_CHANGED", "标签、分类或图片已变化，请重新预览")
+    if report["new_categories"]:
+        await db.datasets.update_one({"id": dataset_id}, {"$set": {"custom_categories": report["categories"], "updated_at": now()}})
+    for category in report["counts"]:
+        ids = [asset_id for asset_id, key in report["assignments"].items() if key == category]
+        for offset in range(0, len(ids), 1000):
+            await db.dataset_memberships.update_many(
+                {"dataset_id": dataset_id, "asset_id": {"$in": ids[offset:offset + 1000]}},
+                {"$set": {"split": category, "split_updated_at": now()}},
+            )
+    if report["changed_count"] and not report["new_categories"]:
+        await db.datasets.update_one({"id": dataset_id}, {"$set": {"updated_at": now()}})
+    await record_audit(actor=user, action="dataset.tag_split", object_type="dataset", object_id=dataset_id,
+                       request_id=request.state.request_id, changes={"tag_key": body.tag_key, "counts": report["counts"],
+                       "changed_count": report["changed_count"]})
+    return {key: value for key, value in report.items() if key != "assignments"}
 
 
 @router.post("/{dataset_id}/auto-split")

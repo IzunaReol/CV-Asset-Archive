@@ -1,11 +1,12 @@
+import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.errors import AppError
 from app.routers import relations
-from app.schemas import RelationBatchRequest, RelationCreate, RevokeRelationRequest
+from app.schemas import AnnotationMatchPreviewRequest, RelationBatchRequest, RelationCreate, RevokeRelationRequest
 
 
 class Cursor:
@@ -41,6 +42,118 @@ def request():
 
 def user():
     return {"id": "user-1", "username": "管理员"}
+
+
+@pytest.mark.asyncio
+async def test_annotation_link_job_reuses_relation_creation_and_reports_partial_failure(monkeypatch):
+    create = AsyncMock(side_effect=[{}, AppError(409, "RELATION_EXISTS", "已存在"), AppError(404, "MISSING", "已归档")])
+    update_job = AsyncMock()
+    monkeypatch.setattr(relations, "_create_relation", create)
+    monkeypatch.setattr(relations, "db", SimpleNamespace(
+        users=SimpleNamespace(find_one=AsyncMock(return_value={**user(), "roles": ["admin"]})),
+        jobs=SimpleNamespace(update_one=update_job),
+    ))
+    pairs = [{"source_id": f"ann-{index}", "target_id": "image"} for index in range(3)]
+    await relations.run_annotation_link_job(
+        {"id": "job", "owner_id": "user-1", "request_id": "req", "relation_pairs": pairs}, asyncio.Event(),
+    )
+
+    assert create.await_count == 3
+    assert create.await_args_list[0].args[0].relation_type.value == "annotates"
+    assert create.await_args_list[0].args[1] == "req"
+    state = update_job.await_args.args[1]["$set"]
+    assert state["state"] == "succeeded"
+    assert state["result"] == {
+        "linked": 1, "existing": 1, "failed": 1,
+        "failures": [{**pairs[2], "code": "MISSING", "message": "已归档"}],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_unlinked", [False, True])
+async def test_unlinked_auto_match_skips_active_annotations_and_unrelated_images(monkeypatch, has_unlinked):
+    annotations = [{"id": "linked", "name": "sample.json", "type": "annotation"}]
+    if has_unlinked:
+        annotations.append({"id": "pending", "name": "sample.xml", "type": "annotation"})
+    images = [
+        {"id": "image", "name": "sample.jpg", "type": "image"},
+        {"id": "noise", "name": "noise.jpg", "type": "image"},
+    ]
+    find_assets = Mock(side_effect=lambda query, _: Cursor(annotations if query["type"] == "annotation" else images))
+    find_relations = Mock(return_value=Cursor([{"id": "r", "source_id": "linked", "target_id": "image"}]))
+    monkeypatch.setattr(relations, "db", SimpleNamespace(
+        assets=SimpleNamespace(find=find_assets),
+        relations=SimpleNamespace(find=find_relations),
+    ))
+    monkeypatch.setattr(relations, "attach_annotation_dataset_effects", AsyncMock())
+    result = await relations.preview_annotation_matches(AnnotationMatchPreviewRequest(unlinked_only=True), user())
+
+    assert result["counts"]["existing"] == result["counts"]["unmatched_images"] == 0
+    assert result["counts"]["annotation_conflicts"] == 0
+    assert [item["source"]["id"] for item in result["ready"]] == (["pending"] if has_unlinked else [])
+    assert find_assets.call_count == (2 if has_unlinked else 1)
+    assert find_relations.call_args.args[0] == {"status": "active", "relation_type": "annotates"}
+
+
+@pytest.mark.asyncio
+async def test_new_annotation_updates_only_datasets_containing_target_image(monkeypatch):
+    memberships = SimpleNamespace(
+        distinct=AsyncMock(return_value=["live", "deleted"]),
+        update_one=AsyncMock(return_value=SimpleNamespace(upserted_id="new-membership")),
+        find_one=AsyncMock(return_value={"_id": 1}),
+    )
+    datasets = SimpleNamespace(
+        find=Mock(return_value=Cursor([{"id": "live"}])),
+        update_one=AsyncMock(),
+    )
+    monkeypatch.setattr(relations, "db", SimpleNamespace(
+        assets=SimpleNamespace(count_documents=AsyncMock(return_value=2)),
+        datasets=datasets, dataset_memberships=memberships,
+    ))
+    await relations.add_annotation_to_image_datasets("annotation", "image", "user")
+    key = {"dataset_id": "live", "asset_id": "annotation"}
+    memberships.distinct.assert_awaited_once_with("dataset_id", {"asset_id": "image"})
+    datasets.find.assert_called_once_with({"id": {"$in": ["live", "deleted"]}, "deleted_at": None}, {"id": 1})
+    assert memberships.update_one.call_args.args[0] == key
+    assert memberships.update_one.call_args.kwargs == {"upsert": True}
+    datasets.update_one.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_auto_match_batches_dataset_effects_and_limits_only_diagnostics(monkeypatch):
+    assets = [
+        {"id": "img-a", "name": "a.jpg", "type": "image"},
+        {"id": "ann-a", "name": "other.xml", "type": "annotation", "media": {"image_refs": ["A.JPG"]}},
+        {"id": "img-b", "name": "b.jpg", "type": "image"},
+        {"id": "ann-b", "name": "b.xml", "type": "annotation"},
+        {"id": "img-c", "name": "c.jpg", "type": "image"},
+        {"id": "img-d", "name": "d.jpg", "type": "image"},
+    ]
+    memberships = Mock(return_value=Cursor([
+        {"asset_id": "img-a", "dataset_id": "already"},
+        {"asset_id": "ann-a", "dataset_id": "already"},
+        {"asset_id": "img-a", "dataset_id": "live"},
+        {"asset_id": "img-b", "dataset_id": "live"},
+        {"asset_id": "img-b", "dataset_id": "deleted"},
+    ]))
+    datasets = Mock(return_value=Cursor([{"id": "already"}, {"id": "live", "name": "Live"}]))
+    monkeypatch.setattr(relations, "db", SimpleNamespace(
+        assets=SimpleNamespace(find=Mock(return_value=Cursor(assets))),
+        relations=SimpleNamespace(find=Mock(return_value=Cursor([]))),
+        dataset_memberships=SimpleNamespace(find=memberships),
+        datasets=SimpleNamespace(find=datasets),
+    ))
+    result = await relations.preview_annotation_matches(AnnotationMatchPreviewRequest(diagnostic_limit=1), user())
+
+    assert result["counts"]["ready"] == len(result["ready"]) == 2
+    assert result["counts"]["unmatched_images"] == 2
+    assert [item["id"] for item in result["unmatched_images"]] == ["img-c"]
+    for pair, annotation_id in zip(result["ready"], ("ann-a", "ann-b"), strict=True):
+        assert pair["dataset_effects"] == [
+            {"dataset_id": "live", "dataset_name": "Live", "added": [annotation_id], "removed": []}
+        ]
+    memberships.assert_called_once()
+    datasets.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -88,7 +201,7 @@ async def test_new_annotation_relation_rejects_second_image(monkeypatch):
     with pytest.raises(AppError) as error:
         await relations._create_relation_locked(
             RelationCreate(source_id="annotation-1", target_id="image-2", relation_type="annotates"),
-            request(), user(),
+            request().state.request_id, user(),
         )
     assert error.value.code == "ANNOTATION_ALREADY_LINKED"
 

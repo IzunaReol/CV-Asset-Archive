@@ -1,7 +1,7 @@
 import { computed, ref } from 'vue'
 import { api } from '../api'
 
-export const jobTypeLabels: Record<string, string> = { export: '素材导出', dataset_export: '数据集导出', trash_empty: '清空回收站' }
+export const jobTypeLabels: Record<string, string> = { export: '素材导出', dataset_export: '数据集导出', trash_empty: '清空回收站', annotation_link: '自动关联标注' }
 export const jobStateLabels: Record<string, string> = { queued: '等待处理', running: '处理中', succeeded: '已完成', failed: '失败', cancelled: '已取消' }
 
 export function jobTypeText(type: string) { return jobTypeLabels[type] || type }

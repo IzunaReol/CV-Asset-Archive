@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
@@ -24,9 +25,71 @@ def _box(x: float, y: float, width: float, height: float) -> dict[str, float]:
     }
 
 
+def _is_labelme(data: Any) -> bool:
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("shapes"), list)
+        and {"imageWidth", "imageHeight"}.issubset(data)
+    )
+
+
+def _labelme_reference(data: dict[str, Any], filename: str) -> str:
+    value = data.get("imagePath")
+    if isinstance(value, str) and value.strip():
+        basename = value.replace("\\", "/").strip().rsplit("/", 1)[-1]
+        if basename:
+            return basename
+    return Path(filename).name
+
+
+def _labelme_overlay(data: dict[str, Any], filename: str, image_name: str) -> dict[str, Any]:
+    reference = _labelme_reference(data, filename)
+    if _stem(reference) != _stem(image_name):
+        return {"format": "LabelMe", "matched": False, "items": []}
+    dimensions = (data["imageWidth"], data["imageHeight"])
+    if any(type(value) not in (int, float) or not 0 < value < math.inf for value in dimensions):
+        raise ValueError("LabelMe image width and height must be positive finite numbers")
+    width, height = dimensions
+    items = []
+    for index, shape in enumerate(data["shapes"]):
+        if not isinstance(shape, dict):
+            continue
+        kind = shape.get("shape_type") or "polygon"
+        points = shape.get("points")
+        if not isinstance(points, list) or not (
+            kind == "rectangle" and len(points) == 2 or kind == "polygon" and len(points) >= 3
+        ):
+            continue
+        if any(
+            not isinstance(point, list) or len(point) != 2
+            or any(type(value) not in (int, float) or not -math.inf < value < math.inf for value in point)
+            for point in points
+        ):
+            continue
+        normalized = [
+            {"x": _clamp(x / width), "y": _clamp(y / height)} for x, y in points
+        ]
+        xs = [point["x"] for point in normalized]
+        ys = [point["y"] for point in normalized]
+        bbox = _box(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        if not bbox["width"] or not bbox["height"]:
+            continue
+        item = {"id": f"labelme:{index}", "label": str(shape.get("label") or "未命名类别"), "bbox": bbox}
+        if kind == "polygon":
+            item["polygons"] = [normalized]
+        items.append(item)
+    return {
+        "format": "LabelMe", "matched": True, "image": reference, "items": items,
+        "ignored_shapes": len(data["shapes"]) - len(items),
+    }
+
+
 def parse_coco_overlay(content: bytes, image_name: str) -> dict[str, Any]:
-    data = json.loads(content.decode("utf-8-sig"))
-    if not {"images", "annotations", "categories"}.issubset(data):
+    return _coco_overlay(json.loads(content.decode("utf-8-sig")), image_name)
+
+
+def _coco_overlay(data: Any, image_name: str) -> dict[str, Any]:
+    if not isinstance(data, dict) or not {"images", "annotations", "categories"}.issubset(data):
         raise ValueError("JSON is not a valid COCO dataset")
     matches = [
         item
@@ -261,7 +324,18 @@ def annotation_document_metadata(content: bytes, filename: str) -> dict[str, Any
             data = json.loads(content.decode("utf-8-sig"))
         except (json.JSONDecodeError, UnicodeError):
             return None
-        if not {"images", "annotations", "categories"}.issubset(data):
+        if _is_labelme(data):
+            reference = _labelme_reference(data, filename)
+            overlay = _labelme_overlay(data, filename, reference)
+            items = overlay["items"]
+            polygons = sum("polygons" in item for item in items)
+            return {
+                "annotation_format": "LabelMe",
+                "image_refs": [reference],
+                "classes": sorted({item["label"] for item in items}),
+                "shape_stats": {"boxes": len(items) - polygons, "polygons": polygons, "ignored": overlay["ignored_shapes"]},
+            }
+        if not isinstance(data, dict) or not {"images", "annotations", "categories"}.issubset(data):
             return None
         categories = [str(item.get("name", item.get("id"))) for item in data["categories"]]
         supported = sum(
@@ -466,7 +540,10 @@ def parse_annotation_overlay(
 ) -> dict[str, Any]:
     suffix = Path(filename).suffix.casefold()
     if suffix == ".json":
-        return parse_coco_overlay(content, image_name)
+        data = json.loads(content.decode("utf-8-sig"))
+        if _is_labelme(data):
+            return _labelme_overlay(data, filename, image_name)
+        return _coco_overlay(data, image_name)
     if suffix == ".zip":
         return parse_yolo_overlay(content, image_name)
     if suffix == ".txt":

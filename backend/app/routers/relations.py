@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import re
 from datetime import datetime, timedelta
 from pathlib import PurePath
@@ -5,13 +7,15 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from pymongo import ASCENDING, DESCENDING
+from pymongo.errors import DuplicateKeyError
 
 from ..audit import record_audit
 from ..database import db
-from ..dependencies import RelationReadUser, RelationRevokeUser, RelationWriteUser
+from ..dependencies import RelationReadUser, RelationRevokeUser, RelationWriteUser, ensure_action_access
 from ..errors import AppError
 from ..schemas import (
     AnnotationMatchPreviewRequest,
+    AnnotationLinkJobRequest,
     RelationBatchRequest,
     RelationCreate,
     RelationFilterType,
@@ -21,6 +25,7 @@ from ..schemas import (
 from ..utils import new_id, now, public_document
 
 router = APIRouter(prefix="/relations", tags=["relations"])
+logger = logging.getLogger(__name__)
 
 
 async def annotation_dataset_effect(annotation_id: str, image_id: str, *, exclude_relation_id: str | None = None) -> list[dict[str, Any]]:
@@ -43,12 +48,65 @@ async def annotation_dataset_effect(annotation_id: str, image_id: str, *, exclud
     return effects
 
 
+async def attach_annotation_dataset_effects(pairs: list[dict[str, Any]]) -> None:
+    if not pairs:
+        return
+    asset_ids = list({asset["id"] for pair in pairs for asset in (pair["source"], pair["target"])})
+    datasets_by_asset: dict[str, set[str]] = {}
+    for offset in range(0, len(asset_ids), 1000):
+        async for row in db.dataset_memberships.find(
+            {"asset_id": {"$in": asset_ids[offset:offset + 1000]}},
+            {"_id": 0, "asset_id": 1, "dataset_id": 1},
+        ):
+            datasets_by_asset.setdefault(row["asset_id"], set()).add(row["dataset_id"])
+
+    dataset_ids = list({dataset_id for memberships in datasets_by_asset.values() for dataset_id in memberships})
+    names = {}
+    for offset in range(0, len(dataset_ids), 1000):
+        async for dataset in db.datasets.find(
+            {"id": {"$in": dataset_ids[offset:offset + 1000]}, "deleted_at": None},
+            {"_id": 0, "id": 1, "name": 1},
+        ):
+            names[dataset["id"]] = dataset.get("name", dataset["id"])
+
+    for pair in pairs:
+        annotation_id, image_id = pair["source"]["id"], pair["target"]["id"]
+        missing = datasets_by_asset.get(image_id, set()) - datasets_by_asset.get(annotation_id, set())
+        pair["dataset_effects"] = [
+            {"dataset_id": dataset_id, "dataset_name": names[dataset_id], "added": [annotation_id], "removed": []}
+            for dataset_id in sorted(missing) if dataset_id in names
+        ]
+
+
 async def sync_annotation_datasets(image_id: str, actor_id: str) -> None:
     from .datasets import sync_annotation_memberships
     dataset_ids = await db.dataset_memberships.distinct("dataset_id", {"asset_id": image_id})
     for dataset_id in dataset_ids:
         if await db.datasets.find_one({"id": dataset_id, "deleted_at": None}):
             await sync_annotation_memberships(dataset_id, actor_id)
+
+
+async def add_annotation_to_image_datasets(annotation_id: str, image_id: str, actor_id: str) -> None:
+    dataset_ids = await db.dataset_memberships.distinct("dataset_id", {"asset_id": image_id})
+    if not dataset_ids:
+        return
+    active_assets = await db.assets.count_documents({"id": {"$in": [annotation_id, image_id]}, "archived_at": None})
+    if active_assets != 2:
+        return
+    async for dataset in db.datasets.find({"id": {"$in": dataset_ids}, "deleted_at": None}, {"id": 1}):
+        dataset_id = dataset["id"]
+        key = {"dataset_id": dataset_id, "asset_id": annotation_id}
+        updated = await db.dataset_memberships.update_one(
+            key,
+            {"$setOnInsert": {**key, "id": new_id(), "created_by": actor_id, "created_at": now()}},
+            upsert=True,
+        )
+        if updated.upserted_id is not None:
+            await db.datasets.update_one({"id": dataset_id}, {"$set": {"updated_at": now()}})
+            if not await db.dataset_memberships.find_one({"dataset_id": dataset_id, "asset_id": image_id}, {"_id": 1}):
+                from .datasets import sync_annotation_memberships
+
+                await sync_annotation_memberships(dataset_id, actor_id)
 
 
 def relation_asset_summary(asset: dict[str, Any]) -> dict[str, Any]:
@@ -163,6 +221,10 @@ async def validate_relation(body: RelationCreate) -> None:
 async def create_relation(
     body: RelationCreate, request: Request, user: RelationWriteUser
 ) -> dict[str, Any]:
+    return await _create_relation(body, request.state.request_id, user)
+
+
+async def _create_relation(body: RelationCreate, request_id: str, user: dict[str, Any]) -> dict[str, Any]:
     await validate_relation(body)
     lock_token = None
     if body.relation_type.value == "annotates":
@@ -175,13 +237,13 @@ async def create_relation(
         if not acquired.modified_count:
             raise AppError(409, "ANNOTATION_RELATION_BUSY", "标注关联正在修改，请稍后重试")
     try:
-        return await _create_relation_locked(body, request, user)
+        return await _create_relation_locked(body, request_id, user)
     finally:
         if lock_token:
             await db.assets.update_one({"id": body.source_id, "relation_write_token": lock_token}, {"$unset": {"relation_write_token": "", "relation_write_expires_at": ""}})
 
 
-async def _create_relation_locked(body: RelationCreate, request: Request, user: RelationWriteUser) -> dict[str, Any]:
+async def _create_relation_locked(body: RelationCreate, request_id: str, user: dict[str, Any]) -> dict[str, Any]:
     if body.relation_type.value == "annotates":
         existing_target = await db.relations.find_one({"source_id": body.source_id, "relation_type": "annotates", "status": "active", "target_id": {"$ne": body.target_id}})
         if existing_target:
@@ -211,7 +273,7 @@ async def _create_relation_locked(body: RelationCreate, request: Request, user: 
     await db.relations.insert_one(relation)
     if body.relation_type.value == "annotates":
         try:
-            await sync_annotation_datasets(body.target_id, user["id"])
+            await add_annotation_to_image_datasets(body.source_id, body.target_id, user["id"])
         except Exception:
             await db.relations.delete_one({"id": relation["id"]})
             await sync_annotation_datasets(body.target_id, user["id"])
@@ -221,9 +283,93 @@ async def _create_relation_locked(body: RelationCreate, request: Request, user: 
         action="relation.created",
         object_type="relation",
         object_id=relation["id"],
-        request_id=request.state.request_id,
+        request_id=request_id,
     )
     return public_document(relation) or {}
+
+
+@router.post("/annotation-link-jobs", status_code=202)
+async def queue_annotation_links(
+    body: AnnotationLinkJobRequest, request: Request, user: RelationWriteUser,
+) -> dict[str, Any]:
+    job_id = f"annotation-link:{user['id']}:{body.submission_id}"
+    pairs = [pair.model_dump() for pair in body.pairs]
+    job = {
+        "_id": job_id, "id": job_id, "type": "annotation_link", "name": "自动关联标注",
+        "state": "queued", "progress": 0, "owner_id": user["id"],
+        "input": {"asset_count": len(pairs)}, "relation_pairs": pairs,
+        "request_id": request.state.request_id, "created_at": now(), "updated_at": now(),
+    }
+    try:
+        await db.jobs.insert_one(job)
+    except DuplicateKeyError:
+        previous = await db.jobs.find_one({"_id": job_id}, {"relation_pairs": 1, "state": 1})
+        if previous is None or previous["relation_pairs"] != pairs:
+            raise AppError(409, "ANNOTATION_JOB_CONFLICT", "提交内容已变化，请重新预检") from None
+        return {"id": job_id, "state": previous["state"]}
+    return {"id": job_id, "state": "queued"}
+
+
+async def run_annotation_link_job(job: dict[str, Any], stop: asyncio.Event) -> None:
+    query = {"id": job["id"], "state": "running"}
+    pairs = job["relation_pairs"]
+    result = {"linked": 0, "existing": 0, "failed": 0}
+    failures = []
+    try:
+        actor = await db.users.find_one({"id": job["owner_id"], "status": "active"})
+        if actor is None:
+            raise AppError(403, "PERMISSION_DENIED", "任务提交人已停用")
+        ensure_action_access(actor, "relation_manage")
+        for index, pair in enumerate(pairs, 1):
+            if stop.is_set():
+                await db.jobs.update_one(query, {"$set": {"state": "queued", "updated_at": now(), "progress": 0}})
+                return
+            try:
+                await _create_relation(
+                    RelationCreate(**pair, relation_type="annotates", provenance={"source": "filename-match"}),
+                    job["request_id"], actor,
+                )
+                result["linked"] += 1
+            except AppError as exc:
+                if exc.code == "RELATION_EXISTS":
+                    result["existing"] += 1
+                else:
+                    result["failed"] += 1
+                    if len(failures) < 20:
+                        failures.append({**pair, "code": exc.code, "message": exc.message})
+            if index % 20 == 0:
+                await db.jobs.update_one(query, {"$set": {
+                    "progress": int(index * 100 / len(pairs)), "updated_at": now(), "result": result,
+                }})
+        state = "failed" if result["failed"] == len(pairs) else "succeeded"
+        error = {"code": "ANNOTATION_LINK_FAILED", "message": failures[0]["message"]} if state == "failed" else None
+    except Exception:
+        logger.exception("Annotation link job failed")
+        state = "failed"
+        error = {"code": "ANNOTATION_LINK_FAILED", "message": "后台关联未完成，可重新预检剩余标注"}
+    await db.jobs.update_one(query, {"$set": {
+        "state": state, "progress": 100 if state == "succeeded" else 0,
+        "result": {**result, "failures": failures}, "error": error,
+        "updated_at": now(), "expires_at": now() + timedelta(days=30),
+    }})
+
+
+async def consume_annotation_link_jobs(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            job = await db.jobs.find_one_and_update(
+                {"type": "annotation_link", "state": "queued"},
+                {"$set": {"state": "running", "updated_at": now()}}, sort=[("created_at", ASCENDING)],
+            )
+            if job:
+                await run_annotation_link_job(job, stop)
+                continue
+        except Exception:
+            logger.exception("Unable to process annotation link queue")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1)
+        except TimeoutError:
+            pass
 
 
 @router.post("/batch")
@@ -276,13 +422,22 @@ async def preview_annotation_matches(
     requested_annotation_ids = list(dict.fromkeys(body.annotation_ids))
     scan_all = not requested_image_ids and not requested_annotation_ids
     requested_ids = [*requested_image_ids, *requested_annotation_ids]
+    projection = {"_id": 0, "id": 1, "name": 1, "type": 1, "tags": 1, "media.image_refs": 1}
+    relation_query: dict[str, Any] = {"relation_type": "annotates", "status": "active"}
+    if not scan_all:
+        relation_query["source_id"] = {"$in": requested_annotation_ids}
+    active_relations = [
+        item async for item in db.relations.find(relation_query, {"_id": 0, "id": 1, "source_id": 1, "target_id": 1})
+    ]
+    existing_pairs = {(item["source_id"], item["target_id"]): item for item in active_relations}
+    annotation_targets = {item["source_id"]: item["target_id"] for item in active_relations}
     assets: dict[str, dict[str, Any]] = {}
     if requested_ids:
         assets = {
             item["id"]: item
             async for item in db.assets.find(
                 {"id": {"$in": requested_ids}, "archived_at": None},
-                {"id": 1, "name": 1, "type": 1, "tags": 1, "media": 1},
+                projection,
             )
         }
 
@@ -301,10 +456,11 @@ async def preview_annotation_matches(
     all_assets = [
         item
         async for item in db.assets.find(
-            {"type": {"$in": ["image", "annotation"]}, "archived_at": None},
-            {"id": 1, "name": 1, "type": 1, "tags": 1, "media": 1},
+            {"type": "annotation" if body.unlinked_only else {"$in": ["image", "annotation"]}, "archived_at": None},
+            projection,
         )
-    ]
+        if not body.unlinked_only or item["id"] not in annotation_targets
+    ] if scan_all else list(assets.values())
     selected_images = (
         [item for item in all_assets if item["type"] == "image"]
         if scan_all
@@ -324,39 +480,28 @@ async def preview_annotation_matches(
         ]
     )
 
-    images_by_stem: dict[str, list[dict[str, Any]]] = {}
-    for image in all_assets:
-        if image["type"] == "image":
-            images_by_stem.setdefault(filename_stem(image["name"]), []).append(image)
+    if body.unlinked_only and not scan_all:
+        selected_annotations = [item for item in selected_annotations if item["id"] not in annotation_targets]
 
     claims_by_stem: dict[str, list[dict[str, Any]]] = {}
-    annotation_claims: dict[str, set[str]] = {}
-    for annotation in all_assets:
-        if annotation["type"] != "annotation":
-            continue
+    for annotation in selected_annotations:
         references = annotation.get("media", {}).get("image_refs") or [annotation["name"]]
         stems = {filename_stem(str(reference)) for reference in references if reference}
-        annotation_claims[annotation["id"]] = stems
         for stem in stems:
             claims_by_stem.setdefault(stem, []).append(annotation)
 
-    selected_image_ids = {item["id"] for item in selected_images}
-    selected_annotation_ids = {item["id"] for item in selected_annotations}
-    candidate_stems = {
-        stem for image in selected_images for stem in [filename_stem(image["name"])]
-    } | {
-        stem
-        for annotation in selected_annotations
-        for stem in annotation_claims.get(annotation["id"], set())
-    }
-
-    relation_query: dict[str, Any] = {
-        "relation_type": "annotates",
-        "status": "active",
-    }
-    active_relations = [item async for item in db.relations.find(relation_query)]
-    existing_pairs = {(item["source_id"], item["target_id"]): item for item in active_relations}
-    annotation_targets = {item["source_id"]: item["target_id"] for item in active_relations}
+    images_by_stem: dict[str, list[dict[str, Any]]] = {}
+    if scan_all and body.unlinked_only and claims_by_stem:
+        async for image in db.assets.find({"type": "image", "archived_at": None}, projection):
+            stem = filename_stem(image["name"])
+            if stem in claims_by_stem:
+                images_by_stem.setdefault(stem, []).append(image)
+    else:
+        for image in selected_images:
+            stem = filename_stem(image["name"])
+            if not body.unlinked_only or stem in claims_by_stem:
+                images_by_stem.setdefault(stem, []).append(image)
+    candidate_stems = images_by_stem.keys() | claims_by_stem.keys()
     planned_targets: dict[str, str] = {}
     ready = []
     existing = []
@@ -364,14 +509,12 @@ async def preview_annotation_matches(
     annotation_conflicts = []
     conflicted_annotation_ids: set[str] = set()
     unmatched_images = []
+    unmatched_image_count = 0
     matched_annotation_ids: set[str] = set()
 
     for stem in sorted(candidate_stems):
         images = images_by_stem.get(stem, [])
         annotations = claims_by_stem.get(stem, [])
-        if not scan_all:
-            images = [item for item in images if item["id"] in selected_image_ids]
-            annotations = [item for item in annotations if item["id"] in selected_annotation_ids]
         if len(images) > 1:
             image_conflicts.append(
                 {"stem": stem, "items": [relation_asset_summary(item) for item in images]}
@@ -390,7 +533,9 @@ async def preview_annotation_matches(
             continue
         image = images[0]
         if not annotations:
-            unmatched_images.append(relation_asset_summary(image))
+            unmatched_image_count += 1
+            if body.diagnostic_limit is None or len(unmatched_images) < body.diagnostic_limit:
+                unmatched_images.append(relation_asset_summary(image))
             continue
         annotation = annotations[0]
         matched_annotation_ids.add(annotation["id"])
@@ -407,15 +552,15 @@ async def preview_annotation_matches(
             annotation_conflicts.append({"stem": stem, "items": [relation_asset_summary(annotation)], "message": "一份标注只能关联一张图片"})
         else:
             planned_targets[annotation["id"]] = image["id"]
-            pair["dataset_effects"] = await annotation_dataset_effect(annotation["id"], image["id"])
             ready.append(pair)
 
-    unmatched_annotations = [
-        relation_asset_summary(item)
-        for item in selected_annotations
+    await attach_annotation_dataset_effects(ready)
+    unmatched_annotation_assets = [
+        item for item in selected_annotations
         if item["id"] not in matched_annotation_ids and item["id"] not in conflicted_annotation_ids
     ]
-    return {
+    unmatched_annotations = [relation_asset_summary(item) for item in unmatched_annotation_assets[:body.diagnostic_limit]]
+    groups = {
         "ready": ready,
         "existing": existing,
         "image_conflicts": image_conflicts,
@@ -423,16 +568,18 @@ async def preview_annotation_matches(
         "unmatched_images": unmatched_images,
         "unmatched_annotations": unmatched_annotations,
         "invalid": invalid,
-        "counts": {
-            "ready": len(ready),
-            "existing": len(existing),
-            "image_conflicts": len(image_conflicts),
-            "annotation_conflicts": len(annotation_conflicts),
-            "unmatched_images": len(unmatched_images),
-            "unmatched_annotations": len(unmatched_annotations),
-            "invalid": len(invalid),
-        },
     }
+    counts = {key: len(items) for key, items in groups.items()}
+    counts["unmatched_images"] = unmatched_image_count
+    counts["unmatched_annotations"] = len(unmatched_annotation_assets)
+    if body.diagnostic_limit is not None:
+        for key in ("existing", "image_conflicts", "annotation_conflicts"):
+            groups[key] = groups[key][:body.diagnostic_limit]
+        for key in ("image_conflicts", "annotation_conflicts"):
+            for conflict in groups[key]:
+                conflict["item_count"] = len(conflict["items"])
+                conflict["items"] = conflict["items"][:body.diagnostic_limit]
+    return {**groups, "counts": counts}
 
 
 @router.get("")

@@ -56,6 +56,17 @@ async def test_publication_quality_blocks_invalid_member(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_publication_quality_can_limit_details_without_changing_counts_or_token(monkeypatch):
+    original = {"issues": {"unlabeled_images": [{"id": str(i)} for i in range(3)]}, "token": "check"}
+    monkeypatch.setattr(datasets, "_publication_quality", AsyncMock(return_value=(original.copy(), [])))
+    summary = await datasets.publication_quality("dataset", {"id": "user"}, issue_limit=1)
+    assert summary["issue_counts"] == {"unlabeled_images": 3}
+    assert summary["issues"] == {"unlabeled_images": [{"id": "0"}]}
+    full = await datasets.publication_quality("dataset", {"id": "user"}, issue_limit=None)
+    assert full == original and full["token"] == summary["token"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("token,acknowledged,expected", [
     ("old" * 21 + "o", True, "DATASET_QUALITY_CHANGED"),
     ("a" * 64, False, "DATASET_QUALITY_ACK_REQUIRED"),

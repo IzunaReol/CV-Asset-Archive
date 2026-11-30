@@ -60,6 +60,11 @@ async def test_project_overview_groups_current_members_and_deduplicates_models(m
         assets=assets,
     )
     monkeypatch.setattr(projects, "db", database)
+    totals = AsyncMock(return_value={
+        "d1": {"image": {"count": 2, "size": 20}, "annotation": {"count": 1, "size": 2}},
+        "d2": {"video": {"count": 1, "size": 10}},
+    })
+    monkeypatch.setattr(projects, "current_member_totals", totals)
     result = await projects.project_overview({"roles": ["admin"]}, projects=["A", "B"])
 
     assert result["summary"] == {"project_count": 2, "dataset_count": 2, "model_count": 1, "file_count": 0}
@@ -70,7 +75,7 @@ async def test_project_overview_groups_current_members_and_deduplicates_models(m
     assert a["dataset_counts"]["video"] == 1
     assert b["dataset_count"] == 1
     assert b["dataset_counts"]["image"] == 2
-    database.dataset_memberships.aggregate.assert_awaited_once()
+    totals.assert_awaited_once_with(database, ["d1", "d2"])
     assets.aggregate.assert_not_awaited()
     assets.count_documents.assert_not_awaited()
     assert a["models"][0]["sources"] == ["数据集关联", "项目标签"]
@@ -110,6 +115,7 @@ async def test_project_models_show_configured_parameters_and_sort_by_latest_link
         ]))),
     )
     monkeypatch.setattr(projects, "db", database)
+    monkeypatch.setattr(projects, "current_member_totals", AsyncMock(return_value={"d1": {}}))
     result = await projects.project_overview({"roles": ["admin"]}, projects=["A"])
 
     project_models = result["projects"][0]["models"]

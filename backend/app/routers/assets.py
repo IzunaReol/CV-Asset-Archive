@@ -717,9 +717,20 @@ async def asset_query(q: str, no_tags: bool, asset_type: list[str], match: str, 
     return {"$and": clauses}
 
 
+async def exclude_dataset_members(query: dict[str, Any], dataset_id: str | None, user: dict[str, Any]) -> dict[str, Any]:
+    if not dataset_id:
+        return query
+    ensure_action_access(user, "dataset_members_manage", "datasets")
+    if not await db.datasets.find_one({"id": dataset_id, "deleted_at": None}, {"id": 1}):
+        raise AppError(404, "DATASET_NOT_FOUND", "数据集不存在")
+    member_ids = await db.dataset_memberships.distinct("asset_id", {"dataset_id": dataset_id})
+    return {"$and": [query, {"id": {"$nin": member_ids}}]} if member_ids else query
+
+
 @router.post("/selection-sets", status_code=201)
 async def create_asset_selection(body: AssetSelectionCreate, user: AssetReadUser) -> dict[str, Any]:
     query = await asset_query(body.q, body.no_tags, [item.value for item in body.asset_type], body.match, body.tag)
+    query = await exclude_dataset_members(query, body.exclude_dataset_id, user)
     ids = [item["id"] async for item in db.assets.find(query, {"id": 1}).limit(100001)]
     if len(ids) > 100000:
         raise AppError(413, "SELECTION_TOO_LARGE", "当前筛选结果超过 10 万项，请缩小范围")
@@ -762,8 +773,11 @@ async def list_assets(
     sort: str = "created_at",
     direction: str = Query("desc", pattern="^(asc|desc)$"),
     after: str | None = None,
+    exclude_dataset_id: str | None = Query(default=None, max_length=80),
+    compact: bool = False,
 ) -> dict[str, Any]:
     mongo_filter = await asset_query(q, no_tags, asset_type, match, tag)
+    mongo_filter = await exclude_dataset_members(mongo_filter, exclude_dataset_id, user)
     sort_field = sort if sort in ALLOWED_SORTS else "created_at"
     order = DESCENDING if direction == "desc" else 1
     total = await db.assets.count_documents(mongo_filter)
@@ -776,8 +790,11 @@ async def list_assets(
             {sort_field: {comparison: previous[sort_field]}},
             {sort_field: previous[sort_field], "id": {"$gt": previous["id"]}},
         ]}]}
+    if total == 0 or (not after and (page - 1) * page_size >= total):
+        return {"items": [], "page": page, "page_size": page_size, "total": total, "next_cursor": None}
+    projection = {"_id": 0, "id": 1, "type": 1, "name": 1, "tags": 1, "preview_key": 1} if compact else None
     cursor = (
-        db.assets.find(mongo_filter)
+        db.assets.find(mongo_filter, projection)
         .sort([(sort_field, order), ("id", ASCENDING)])
         .skip(0 if after else (page - 1) * page_size)
         .limit(page_size)
@@ -787,6 +804,8 @@ async def list_assets(
         result = public_document(item) or {}
         if item.get("preview_key"):
             result["preview_url"] = await asyncio.to_thread(presigned_get, item["preview_key"])
+        if compact:
+            result.pop("preview_key", None)
         items.append(result)
     image_ids = [item["id"] for item in items if item.get("type") == "image"]
     annotated_ids = set(await db.relations.distinct("target_id", {

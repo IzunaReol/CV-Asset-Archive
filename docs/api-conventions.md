@@ -70,6 +70,8 @@
 - 自动关联：`POST /relations/annotation-match-preview`
 - 关系详情：`GET /relations/{id}`、`GET /relations/{id}/revoke-preview`、`POST /relations/{id}/revoke`、`GET /relations/graph/{asset_id}`
 - 数据集：`GET|POST /datasets`、`GET /datasets/options`、`GET /datasets/{id}`、`GET|POST|DELETE /datasets/{id}/members`、`POST /datasets/{id}/members/preview`、`POST /datasets/{id}/members/status`、`GET /datasets/{id}/tag-distribution`、`POST /datasets/{id}/versions`、`GET /datasets/{id}/versions/{version_id}`、`GET /datasets/{id}/compare`、`POST /datasets/{id}/restore`、`GET|POST /datasets/{id}/models`、`POST /datasets/{id}/export`
+
+`GET /datasets/{id}/tag-distribution` 的 `items` 保留跨标签名称的标签值汇总；新增 `groups`，每组包含标签 `key` 和该标签下的 `items: [[标签值, 数量], ...]`。多值标签按每个标签值分别计数，饼图占比以所选标签的标签值数量合计为分母。
 - 集合与视图：`GET|POST /collections`、`POST /collections/{id}/freeze`、`GET|POST /saved-views`
 - 任务与下载：`POST /exports`、`GET /jobs`、`GET /jobs/{id}`、`GET /jobs/maintenance/export-size-backfill`、`POST /jobs/{id}/retry`、`POST /jobs/{id}/cancel`、`GET /exports/{id}/download-url`
 

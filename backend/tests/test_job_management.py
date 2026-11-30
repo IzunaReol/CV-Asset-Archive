@@ -49,7 +49,7 @@ def test_task_center_excludes_asset_processing_jobs(monkeypatch):
     ))
 
     query = database.jobs.count_documents.call_args.args[0]
-    assert query["type"] == {"$in": ["export", "dataset_export", "trash_empty"]}
+    assert query["type"] == {"$in": ["export", "dataset_export", "trash_empty", "annotation_link"]}
     assert result["items"] == []
 
 

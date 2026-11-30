@@ -298,7 +298,7 @@ async def list_jobs(
         if "admin" in user["roles"] or "data_manager" in user["roles"]
         else {"owner_id": user["id"]}
     )
-    visible_job_types = ["export", "dataset_export", "trash_empty"]
+    visible_job_types = ["export", "dataset_export", "trash_empty", "annotation_link"]
     if download_only:
         query["type"] = {"$in": ["export", "dataset_export"]}
     elif job_type:
@@ -317,7 +317,7 @@ async def list_jobs(
             query["created_at"]["$lte"] = created_to
     total = await db.jobs.count_documents(query)
     cursor = (
-        db.jobs.find(query).sort([("created_at", -1), ("id", -1)]).skip((page - 1) * page_size).limit(page_size)
+        db.jobs.find(query, {"relation_pairs": 0}).sort([("created_at", -1), ("id", -1)]).skip((page - 1) * page_size).limit(page_size)
     )
     jobs = [item async for item in cursor]
     return {
@@ -344,7 +344,7 @@ async def get_job(job_id: str, user: JobReadUser) -> dict[str, Any]:
     query: dict[str, Any] = {"id": job_id}
     if not ({"admin", "data_manager"} & set(user["roles"])):
         query["owner_id"] = user["id"]
-    job = await db.jobs.find_one(query)
+    job = await db.jobs.find_one(query, {"relation_pairs": 0})
     if job is None:
         raise AppError(404, "JOB_NOT_FOUND", "任务不存在")
     return public_document(job) or {}

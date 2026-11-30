@@ -8,7 +8,7 @@ const job = {
   progress: 100,
   input: { asset_count: 3 },
   result: { size: 5242880 },
-  created_at: '2026-09-25T01:00:00Z',
+  created_at: new Date().toISOString(),
 }
 
 const tokens = {
@@ -105,20 +105,45 @@ test('自动关联结果按数据集汇总标注变更并去重', async ({ page 
     { source:{id:'annotation-2',name:'b.txt'}, target:{id:'image-2',name:'b.jpg'}, dataset_effects:[{dataset_id:'dataset-1',dataset_name:'疲劳算法数据集',added:['annotation-2'],removed:[]},{dataset_id:'dataset-2',dataset_name:'安全帽数据集',added:['annotation-2'],removed:[]}] },
     { source:{id:'annotation-3',name:'c.txt'}, target:{id:'image-3',name:'c.jpg'}, dataset_effects:[{dataset_id:'dataset-1',dataset_name:'疲劳算法数据集',added:['annotation-3'],removed:[]}] },
   ]
-  await page.route('**/api/v1/relations/annotation-match-preview', route => json(route, {
-    ready, counts:{ready:3,existing:0,image_conflicts:0,annotation_conflicts:0,unmatched_images:0,unmatched_annotations:0},
-  }))
+  let releasePreview!: () => void
+  const pendingPreview = new Promise<void>(resolve => { releasePreview = resolve })
+  let previewRequests = 0
+  await page.route('**/api/v1/relations/annotation-match-preview', async route => {
+    previewRequests++
+    expect(route.request().postDataJSON()).toEqual({ diagnostic_limit:100, unlinked_only:true })
+    await pendingPreview
+    await json(route, {
+      ready,
+      unmatched_images:Array.from({length:100},(_,i)=>({id:`unmatched-${i}`,name:`unmatched-${i}.jpg`})),
+      counts:{ready:3,existing:0,image_conflicts:0,annotation_conflicts:0,unmatched_images:8035,unmatched_annotations:0},
+    })
+  })
+  await page.route('**/api/v1/relations/annotation-link-jobs', async route => {
+    const body = route.request().postDataJSON()
+    expect(body.submission_id).toMatch(/^[a-f0-9]{32}:0$/)
+    expect(body.pairs).toEqual(ready.map(item => ({source_id:item.source.id,target_id:item.target.id})))
+    await route.fulfill({status:202,contentType:'application/json',body:JSON.stringify({id:'link-job',state:'queued'})})
+  })
   await page.addInitScript(value => localStorage.setItem('cv-archive-session', JSON.stringify(value)), tokens)
   await page.goto('/')
   await page.locator('.sidebar nav').getByRole('button',{name:/关联关系/}).click()
   await page.getByRole('button',{name:'自动关联',exact:true}).click()
+  await expect(page.getByRole('button',{name:'正在匹配…'})).toBeDisabled()
   const dialog = page.locator('.relation-preview-dialog')
+  await expect(dialog.getByRole('status')).toHaveText('正在匹配未关联的标注…')
+  await expect(dialog).toHaveCount(1)
+  expect(previewRequests).toBe(1)
+  releasePreview()
   await expect(dialog.getByRole('heading',{name:'自动关联结果'})).toBeVisible()
+  await expect(dialog.locator('.preview-summary')).toContainText('8035')
+  await expect(dialog.locator('.preview-groups p')).toHaveCount(103)
   await expect(dialog.locator('.relation-dataset-effects p')).toHaveText([
     '疲劳算法数据集：加入 3 项，移出 0 项',
     '安全帽数据集：加入 1 项，移出 0 项',
   ])
-  await expect(dialog.getByRole('button',{name:'确认关联 3 组'})).toBeVisible()
+  await dialog.getByRole('button',{name:'确认关联 3 组'}).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByText(/正在后台关联标注/)).toBeVisible()
 })
 
 test('侧栏存储空间只在获取到有效容量时展示', async ({ page }) => {
@@ -428,6 +453,8 @@ test('项目概览进入数据集详情后返回会加载数据集列表', async
   await page.getByRole('button', { name: /项目概览/ }).click()
   await page.locator('.project-dataset-row').filter({ hasText: dataset.name }).click()
   await expect(page.locator('.dataset-detail-head')).toContainText(dataset.name)
+  await expect(page.locator('.dataset-tabs button.active')).toHaveText('概览')
+  await expect(page.locator('.dataset-overview')).toBeVisible()
   await page.getByRole('button', { name: /返回数据集/ }).click()
   await expect(page.locator('.dataset-table')).toContainText(dataset.name)
   expect(listLoads).toBe(1)
@@ -442,6 +469,47 @@ test('项目概览进入数据集详情后返回会加载数据集列表', async
   await expect(page.locator('.dataset-table')).toContainText(dataset.name)
   await expect(page.locator('.dataset-detail-head')).toHaveCount(0)
   expect(listLoads).toBe(3)
+})
+
+test('数据集标签分布可按已有标签名称查看数量和饼图占比', async ({ page }) => {
+  await mockApi(page)
+  const dataset = { id: 'dataset-tags', name: '标签统计数据集', remark: '', status: '待整理', projects: ['烟火检测'], member_count: 4, counts: { image: 4 } }
+  await page.route('**/api/v1/tag-definitions', route => json(route, { items: [
+    { key: 'scene', name: '场景', values: ['室内', '室外'], color: '#2fa783' },
+    { key: 'source', name: '数据来源', values: ['室内'], color: '#64748b' },
+    { key: 'unused', name: '尚未使用', values: ['其他'], color: '#64748b' },
+  ] }))
+  await page.route(/\/api\/v1\/datasets(?:\/.*)?(?:\?.*)?$/, route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/creators')) return json(route, { items: [] })
+    if (path.endsWith('/tag-distribution')) return json(route, { items: [['室内', 4], ['室外', 2]], groups: [
+      { key: 'scene', items: [['室内', 3], ['室外', 2]] },
+      { key: 'source', items: [['室内', 1]] },
+    ] })
+    if (path.endsWith('/members') || path.endsWith('/versions') || path.endsWith('/models')) return json(route, { items: [], total: 0 })
+    if (path.endsWith('/datasets')) return json(route, { items: [dataset], total: 1 })
+    return json(route, dataset)
+  })
+  await page.addInitScript(value => localStorage.setItem('cv-archive-session', JSON.stringify(value)), tokens)
+  await page.goto('/')
+  await page.locator('.sidebar nav').getByRole('button', { name: /数据集/ }).click()
+  await page.locator('.dataset-table').getByRole('button', { name: /标签统计数据集/ }).click()
+  const panel = page.locator('.dataset-tag-distribution')
+  const select = panel.getByRole('combobox', { name: '标签分布统计方式' })
+  await expect(select).toHaveValue('')
+  await expect(panel.locator('.tag-cloud')).toContainText('室内 4')
+  await expect(select.locator('option')).toHaveText(['默认', '场景', '数据来源'])
+  await select.selectOption('scene')
+  await expect(panel.locator('.split-pie')).toBeVisible()
+  await expect(panel.locator('.dataset-tag-pie-legend > div')).toHaveCount(2)
+  await expect(panel.locator('.dataset-tag-pie-legend > div').first()).toContainText('室内')
+  await expect(panel.locator('.dataset-tag-pie-legend > div').first()).toContainText('3 项')
+  await expect(panel.locator('.dataset-tag-pie-legend > div').first()).toContainText('60.0%')
+  await select.selectOption('source')
+  await expect(panel.locator('.dataset-tag-pie-legend > div')).toHaveCount(1)
+  await expect(panel.locator('.dataset-tag-pie-legend')).toContainText('100.0%')
+  await select.selectOption('')
+  await expect(panel.locator('.tag-cloud')).toContainText('室内 4')
 })
 
 test('数据集发布前展示质量提醒并要求确认', async ({ page }) => {
@@ -665,6 +733,53 @@ test('自定义分类可管理，切换不分类后隐藏分类操作', async ({
   await expect(page.locator('.split-summary')).toHaveCount(0)
   await expect(page.getByRole('button',{name:'自动分配类型'})).toHaveCount(0)
   await expect(page.locator('.member-grid .split-badge')).toHaveCount(0)
+})
+
+test('按标签分类仅在确认分配后保存分类和图片归属', async ({ page }) => {
+  await mockApi(page)
+  await page.route('**/api/v1/tag-definitions',route=>json(route,{items:[{key:'subject',name:'主体分类',values:['猫','狗']},{key:'project',name:'项目',values:['测试项目']}]}))
+  const dataset:any={id:'dataset-tag',name:'标签分类测试',status:'待整理',projects:['测试项目'],member_count:2,counts:{image:2},classification_rule:'custom',custom_categories:{}}
+  let applied=0
+  await page.route(/\/api\/v1\/datasets(?:\/.*)?(?:\?.*)?$/,route=>{
+    const path=new URL(route.request().url()).pathname
+    if(path.endsWith('/creators'))return json(route,{items:[]})
+    if(path.endsWith('/split-stats'))return json(route,{image_count:2,counts:{unassigned:applied?0:2,custom_cat:applied?1:0,custom_dog:applied?1:0}})
+    if(path.endsWith('/members'))return json(route,{items:[{id:'cat',name:'cat.jpg',type:'image',size:1,dataset_split:applied?'custom_cat':'unassigned'},{id:'dog',name:'dog.jpg',type:'image',size:1,dataset_split:applied?'custom_dog':'unassigned'}],total:2})
+    if(path.endsWith('/versions')||path.endsWith('/models')||path.endsWith('/tag-distribution'))return json(route,{items:[],total:0})
+    if(path.endsWith('/auto-split/by-tag/preview'))return json(route,{tag_key:'subject',tag_name:'主体分类',categories:{custom_cat:'猫',custom_dog:'狗'},new_categories:{custom_cat:'猫',custom_dog:'狗'},counts:{custom_cat:1,custom_dog:1},matched_count:2,changed_count:2,missing_count:0,ambiguous_count:0,invalid_count:0,token:'a'.repeat(64)})
+    if(path.endsWith('/auto-split/by-tag')){applied++;dataset.custom_categories={custom_cat:'猫',custom_dog:'狗'};return json(route,{matched_count:2})}
+    if(path.endsWith('/datasets'))return json(route,{items:[dataset],total:1})
+    return json(route,dataset)
+  })
+  await page.addInitScript(value=>localStorage.setItem('cv-archive-session',JSON.stringify(value)),tokens)
+  await page.goto('/')
+  await page.locator('.sidebar nav').getByRole('button',{name:/数据集/}).click()
+  await page.locator('.dataset-table').getByRole('button',{name:/标签分类测试/}).click()
+  await page.getByRole('button',{name:'数据管理'}).click()
+  await page.getByRole('button',{name:'自动分配类型'}).click()
+  await expect(page.getByRole('dialog',{name:'自动分配类型'}).locator('.dialog-actions button')).toHaveText(['取消','按标签分类','确认分配'])
+  await page.getByRole('button',{name:'按标签分类'}).click()
+  const selector=page.getByRole('dialog',{name:'选择分类标签'})
+  await expect(selector.getByText('选择一个标签，预览各标签值对应的图片数量。')).toHaveCount(0)
+  await expect(selector.locator('.tag-split-field')).toHaveCSS('gap','10px')
+  await selector.getByRole('button',{name:'标签名称'}).click()
+  await page.getByRole('listbox',{name:'标签名称'}).getByRole('option',{name:'主体分类'}).click()
+  await page.getByRole('button',{name:'确认选择'}).click()
+  const dialog=page.getByRole('dialog',{name:'自动分配类型'})
+  await expect(dialog.locator('.dialog-actions button')).toHaveText(['取消','返回比例分配','确认分配'])
+  await expect(dialog.locator('.auto-split-ratios input')).toHaveCount(2)
+  await expect(dialog.locator('.auto-split-ratios input').first()).toHaveValue('1')
+  expect(applied).toBe(0)
+  await dialog.getByRole('button',{name:'取消'}).click()
+  expect(applied).toBe(0)
+  await page.getByRole('button',{name:'自动分配类型'}).click()
+  await page.getByRole('button',{name:'按标签分类'}).click()
+  await page.getByRole('dialog',{name:'选择分类标签'}).getByRole('button',{name:'标签名称'}).click()
+  await page.getByRole('listbox',{name:'标签名称'}).getByRole('option',{name:'主体分类'}).click()
+  await page.getByRole('button',{name:'确认选择'}).click()
+  await dialog.getByRole('button',{name:'确认分配'}).click()
+  await expect(page.locator('.split-summary')).toContainText('猫')
+  expect(applied).toBe(1)
 })
 
 test('已有关联只能编辑备注并保持模型和版本不变', async ({ page }) => {
@@ -1216,6 +1331,22 @@ async function mockApi(
   })
 }
 
+test('自动关联标注在任务中心仅显示实际关联数和失败数', async ({ page }) => {
+  await mockApi(page)
+  await page.route('**/api/v1/jobs?**', route => json(route, {
+    items: [{...job, id:'link-job', name:'自动关联标注', type:'annotation_link',
+      input:{asset_count:8}, result:{linked:5, existing:2, failed:1}}],
+    total:1,
+  }))
+  await page.addInitScript(value => localStorage.setItem('cv-archive-session', JSON.stringify(value)), tokens)
+  await page.goto('/')
+  await page.locator('.sidebar nav').getByRole('button',{name:/任务中心/}).click()
+  const row = page.locator('.download-table .table-row:not(.head)')
+  await expect(row).toHaveCount(1)
+  await expect(row.locator('.annotation-link-summary')).toHaveText('已关联 5 · 失败 1')
+  await expect(row).not.toContainText(/已存在|8 组/)
+})
+
 test('未登录不能关闭登录层，退出后清空任务数据', async ({ page }) => {
   await mockApi(page)
   await page.goto('/')
@@ -1680,6 +1811,52 @@ test('添加素材高级筛选通过自绘菜单按完整标签值提交', async
   const request=page.waitForRequest(value=>value.url().includes('/api/v1/assets?')&&new URL(value.url()).searchParams.getAll('tag').includes('scene:contains:出脚'))
   await picker.getByRole('button',{name:'应用筛选'}).click()
   await request
+})
+
+test('添加素材可排除当前数据集成员并保持分页与全部选择一致', async ({ page }) => {
+  await mockApi(page)
+  const dataset={id:'dataset-picker',name:'候选筛选数据集',status:'待整理',projects:['测试项目'],member_count:1,counts:{image:1}}
+  const all=[{id:'existing',name:'已加入.jpg',type:'image',size:1,tags:{}},{id:'fresh-1',name:'待加入一.jpg',type:'image',size:1,tags:{}},{id:'fresh-2',name:'待加入二.jpg',type:'image',size:1,tags:{}}]
+  let selectedBody:any=null
+  await page.route(/\/api\/v1\/datasets(?:\/.*)?(?:\?.*)?$/,route=>{
+    const path=new URL(route.request().url()).pathname
+    if(path.endsWith('/creators'))return json(route,{items:[]})
+    if(path.endsWith('/members/status'))return json(route,{existing_ids:['existing']})
+    if(path.endsWith('/members')||path.endsWith('/versions')||path.endsWith('/models')||path.endsWith('/tag-distribution'))return json(route,{items:[],total:0})
+    if(path.endsWith('/split-stats'))return json(route,{image_count:0,counts:{unassigned:0,train:0,val:0,test:0}})
+    if(path.endsWith('/datasets'))return json(route,{items:[dataset],total:1})
+    return json(route,dataset)
+  })
+  await page.route('**/api/v1/assets/selection-sets',route=>{selectedBody=route.request().postDataJSON();return json(route,{selection_id:'selection-1',total:2},201)})
+  await page.route(/\/api\/v1\/assets\?.*$/,route=>{
+    const params=new URL(route.request().url()).searchParams
+    const outside=params.get('exclude_dataset_id')==='dataset-picker'
+    if (outside) {
+      expect(params.get('compact')).toBe('true')
+      expect(params.get('page_size')).toBe('20')
+    }
+    const rows=outside?all.slice(1):all
+    return json(route,{items:rows,total:rows.length})
+  })
+  await page.addInitScript(value=>localStorage.setItem('cv-archive-session',JSON.stringify(value)),tokens)
+  await page.goto('/')
+  await page.locator('.sidebar nav').getByRole('button',{name:/数据集/}).click()
+  await page.locator('.dataset-table').getByRole('button',{name:/候选筛选数据集/}).click()
+  await page.getByRole('button',{name:'数据管理'}).click()
+  await page.getByRole('button',{name:'＋ 添加素材'}).click()
+  const picker=page.locator('.advanced-member-picker')
+  const scope=picker.getByRole('combobox',{name:'添加素材显示范围'})
+  await expect(scope).toHaveValue('all')
+  await expect(picker.locator('.candidate-list>button')).toHaveCount(3)
+  await scope.selectOption('outside')
+  await expect(picker.locator('.candidate-list>button')).toHaveCount(2)
+  await expect(picker.locator('.candidate-list')).not.toContainText('已加入.jpg')
+  await expect(picker.locator('.candidate-footer')).toContainText('全部 2 项')
+  await picker.locator('.candidate-selection-tools').getByRole('button',{name:'全部'}).click()
+  await expect.poll(()=>selectedBody?.exclude_dataset_id).toBe('dataset-picker')
+  await scope.selectOption('all')
+  await expect(picker.locator('.candidate-list>button')).toHaveCount(3)
+  await expect(picker.locator('.candidate-footer')).toContainText('已选 0 项')
 })
 
 test('批量添加标签读取最新标签值且只能选择已有值', async ({ page }) => {

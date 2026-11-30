@@ -131,6 +131,7 @@ html:has(.modal-stage),html:has(.detail-sheet),html:has(.media-viewer),body:has(
 .asset-info small .failed-state { color: #dc2626; }
 .download-table .table-row { grid-template-columns:minmax(190px,1.5fr) minmax(155px,1.05fr) .5fr .65fr .72fr .62fr .68fr 72px; }
 .download-table .progress { max-width:120px; }
+.annotation-link-summary { white-space:nowrap; }
 .job-toolbar { display:flex; align-items:flex-end; justify-content:space-between; gap:14px; margin-bottom:12px; padding:13px 17px; border:1px solid var(--line); border-radius:9px; background:var(--panel); }
 .job-count { flex:0 0 auto; color:var(--ink); font-size:13px; white-space:nowrap; }
 .job-count span { color:var(--muted); }

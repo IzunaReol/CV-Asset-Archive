@@ -59,22 +59,25 @@ async def global_search(
     pattern = {"$regex": re.escape(q.strip()), "$options": "i"}
     groups: list[dict[str, Any]] = []
     if "library" in menus:
-        asset_query = {"archived_at": None, "type": {"$ne": "model"}, "$or": [
+        asset_query = {"archived_at": None, "$or": [
             {"name": pattern}, {"original_filename": pattern}, {"remark": pattern}, {"project": pattern},
         ]}
-        items = await db.assets.find(
-            asset_query,
-            {"_id": 0, "id": 1, "name": 1, "type": 1, "remark": 1},
-        ).sort("updated_at", DESCENDING).limit(limit).to_list(length=None)
-        groups.append({"type": "asset", "label": "素材", "total": await db.assets.count_documents(asset_query), "items": items})
-        model_query = {"archived_at": None, "type": "model", "$or": [
-            {"name": pattern}, {"original_filename": pattern}, {"remark": pattern}, {"project": pattern},
-        ]}
-        models = await db.assets.find(
-            model_query,
-            {"_id": 0, "id": 1, "name": 1, "type": 1, "remark": 1},
-        ).sort("updated_at", DESCENDING).limit(limit).to_list(length=None)
-        groups.append({"type": "model", "label": "模型", "total": await db.assets.count_documents(model_query), "items": models})
+        cursor = await db.assets.aggregate([
+            {"$match": asset_query},
+            {"$group": {
+                "_id": {"$cond": [{"$eq": ["$type", "model"]}, "model", "asset"]},
+                "total": {"$sum": 1},
+                "items": {"$topN": {
+                    "n": limit,
+                    "sortBy": {"updated_at": DESCENDING, "id": 1},
+                    "output": {"id": "$id", "name": "$name", "type": "$type", "remark": "$remark"},
+                }},
+            }},
+        ])
+        by_type = {entry["_id"]: entry async for entry in cursor}
+        for key, label in (("asset", "素材"), ("model", "模型")):
+            if key in by_type:
+                groups.append({"type": key, "label": label, "total": by_type[key]["total"], "items": by_type[key]["items"]})
     if "datasets" in menus:
         dataset_query = {"deleted_at": None, "$or": [{"name": pattern}, {"remark": pattern}, {"description": pattern}]}
         items = await db.datasets.find(

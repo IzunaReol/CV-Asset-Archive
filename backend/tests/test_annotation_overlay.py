@@ -179,3 +179,32 @@ def test_pascal_voc_filename_mismatch_is_not_matched():
 def test_invalid_xml_is_rejected_with_clear_error():
     with pytest.raises(ValueError, match="XML annotation file is invalid"):
         parse_annotation_overlay(b"<annotation>", "broken.xml", "frame.jpg")
+def test_labelme_overlay_and_metadata():
+    content = json.dumps({
+        "imagePath": "images\\sample.JPG",
+        "imageWidth": 200,
+        "imageHeight": 100,
+        "shapes": [
+            {"label": "PinBox", "shape_type": "rectangle", "points": [[80, 70], [40, 20]]},
+            {"label": "Defect", "shape_type": "polygon", "points": [[0, 0], [100, 0], [100, 50]]},
+            {"label": "Ignored", "shape_type": "circle", "points": [[0, 0], [50, 50]]},
+        ],
+    }).encode()
+    overlay = parse_annotation_overlay(content, "renamed.json", "sample.jpg")
+    assert overlay["matched"] and overlay["format"] == "LabelMe"
+    assert overlay["items"][0]["bbox"] == pytest.approx({"x": .2, "y": .2, "width": .2, "height": .5})
+    assert overlay["items"][1]["polygons"][0][-1] == {"x": .5, "y": .5}
+    assert overlay["ignored_shapes"] == 1
+    assert not parse_annotation_overlay(content, "renamed.json", "different.jpg")["matched"]
+    assert annotation_document_metadata(content, "renamed.json") == {
+        "annotation_format": "LabelMe", "image_refs": ["sample.JPG"],
+        "classes": ["Defect", "PinBox"], "shape_stats": {"boxes": 1, "polygons": 1, "ignored": 1},
+    }
+
+
+def test_empty_labelme_document_still_references_image():
+    content = b'{"imageWidth":200,"imageHeight":100,"shapes":[]}'
+    assert annotation_document_metadata(content, "sample.1.json")["image_refs"] == ["sample.1.json"]
+    assert parse_annotation_overlay(content, "sample.1.json", "sample.1.jpg") == {
+        "format": "LabelMe", "matched": True, "image": "sample.1.json", "items": [], "ignored_shapes": 0,
+    }

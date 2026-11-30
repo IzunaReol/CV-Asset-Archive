@@ -1,6 +1,7 @@
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -38,3 +39,24 @@ def test_selection_set_rejects_mixed_payload(monkeypatch):
             {"id": "user"}, ["a"], "selection", []
         ))
     assert exc.value.code == "SELECTION_CONFLICT"
+
+
+@pytest.mark.asyncio
+async def test_excluding_dataset_members_builds_filter_for_list_and_selection(monkeypatch):
+    dataset = SimpleNamespace(find_one=AsyncMock(return_value={"id": "dataset"}))
+    memberships = SimpleNamespace(distinct=AsyncMock(return_value=["already-in-dataset"]))
+    monkeypatch.setattr(assets, "db", SimpleNamespace(datasets=dataset, dataset_memberships=memberships))
+    monkeypatch.setattr(assets, "ensure_action_access", lambda *args: None)
+    query = await assets.exclude_dataset_members({"type": "image"}, "dataset", {"id": "user"})
+    assert query == {"$and": [{"type": "image"}, {"id": {"$nin": ["already-in-dataset"]}}]}
+    assert await assets.exclude_dataset_members({"type": "image"}, None, {"id": "user"}) == {"type": "image"}
+    memberships.distinct.assert_awaited_once_with("asset_id", {"dataset_id": "dataset"})
+
+
+@pytest.mark.asyncio
+async def test_excluding_unknown_dataset_rejects_request(monkeypatch):
+    monkeypatch.setattr(assets, "db", SimpleNamespace(datasets=SimpleNamespace(find_one=AsyncMock(return_value=None))))
+    monkeypatch.setattr(assets, "ensure_action_access", lambda *args: None)
+    with pytest.raises(AppError) as error:
+        await assets.exclude_dataset_members({}, "missing", {"id": "user"})
+    assert error.value.code == "DATASET_NOT_FOUND"

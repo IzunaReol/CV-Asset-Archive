@@ -512,6 +512,117 @@ def _rollback_bundle(bundle_id: str) -> None:
         database.assets.delete_many({"id": {"$in": asset_ids}})
 
 
+def directory_image_entries(archive: zipfile.ZipFile, image_suffixes: set[str]) -> dict[str, tuple[str, ...]] | None:
+    files = [item for item in archive.infolist() if not item.is_dir()]
+    if not files or not any(
+        Path(item.filename).suffix.casefold() in image_suffixes and "/" in item.filename
+        for item in files
+    ):
+        return None
+    if any(Path(item.filename).suffix.casefold() not in image_suffixes for item in files):
+        raise ValueError("目录标签压缩包只能包含图片文件")
+    entries: dict[str, tuple[str, ...]] = {}
+    for item in files:
+        parts = item.filename.split("/")
+        if (len(parts) < 2 or len(parts) > 4 or any(part in {"", ".", ".."} for part in parts)
+                or "\\" in item.filename or item.filename.startswith("/")
+                or len(parts[-1]) > 255):
+            raise ValueError(f"图片目录层级或路径不合法：{item.filename[:160]}")
+        if item.filename in entries:
+            raise ValueError(f"压缩包中存在重复图片路径：{item.filename[:160]}")
+        if item.file_size > 512 * 1024 * 1024:
+            raise ValueError(f"单张图片超过 512 MB：{item.filename[:160]}")
+        entries[item.filename] = tuple(parts[:-1])
+    if sum(item.file_size for item in files) > 10 * 1024 * 1024 * 1024:
+        raise ValueError("目录标签压缩包解压后超过 10 GB")
+    return entries
+
+
+def directory_tag_mapping(entries: dict[str, tuple[str, ...]]) -> dict[str, str]:
+    values = {value for path in entries.values() for value in path}
+    matches: dict[str, list[tuple[str, str]]] = {value: [] for value in values}
+    for definition in database.tag_definitions.find({}, {"key": 1, "name": 1, "values": 1, "asset_types": 1}):
+        if definition.get("asset_types") and "image" not in definition["asset_types"]:
+            continue
+        for value in definition.get("values", []):
+            if value in matches:
+                matches[value].append((definition["key"], definition.get("name", definition["key"])))
+    missing = sorted(value for value, candidates in matches.items() if not candidates)
+    if missing:
+        raise ValueError(f"以下目录名不是已有的图片标签值：{'、'.join(missing[:10])}" +
+                         (f"等共 {len(missing)} 项" if len(missing) > 10 else ""))
+    ambiguous = sorted(value for value, candidates in matches.items() if len(candidates) > 1)
+    if ambiguous:
+        details = "；".join(f"{value}（{'、'.join(name for _, name in matches[value])}）"
+                           for value in ambiguous[:5])
+        raise ValueError(f"目录名同时属于多个标签，无法确定映射：{details}")
+    return {value: candidates[0][0] for value, candidates in matches.items()}
+
+
+def import_directory_tag_bundle(path: Path, bundle: dict, entries: dict[str, tuple[str, ...]],
+                                job_id: str | None = None) -> dict:
+    mapping = directory_tag_mapping(entries)
+    bundle_id = bundle["id"]
+    imported = 0
+    try:
+        with (zipfile.ZipFile(path) as archive,
+              tempfile.TemporaryDirectory(prefix="cv-archive-directory-", dir=WORKER_TEMP_DIR) as temp_dir):
+            for entry, labels in entries.items():
+                image_id = str(uuid.uuid4())
+                image_name = Path(entry).name
+                object_key = f"imports/{bundle_id}/images/{image_id}/original"
+                image_path = Path(temp_dir) / f"{image_id}{Path(image_name).suffix.casefold()}"
+                preview_path = image_path.with_suffix(".preview.jpg")
+                image_bytes = archive.read(entry)
+                image_path.write_bytes(image_bytes)
+                tags = {key: list(value) if isinstance(value, list) else [value]
+                        for key, value in (bundle.get("tags") or {}).items()}
+                for label in labels:
+                    assigned = tags.setdefault(mapping[label], [])
+                    if label not in assigned:
+                        assigned.append(label)
+                preview_key = f"previews/{image_id}.jpg"
+                try:
+                    storage.put_object(MINIO_BUCKET, object_key, io.BytesIO(image_bytes),
+                                       len(image_bytes), content_type=mimetypes.guess_type(image_name)[0]
+                                       or "application/octet-stream")
+                    media, preview_key = image_metadata(image_path, image_id)
+                    timestamp = utcnow()
+                    database.assets.insert_one({
+                        "id": image_id, "name": image_name, "normalized_name": image_name.casefold(),
+                        "type": "image", "object_key": object_key,
+                        "sha256": hashlib.sha256(image_bytes).hexdigest(), "size": len(image_bytes),
+                        "mime_type": mimetypes.guess_type(image_name)[0] or "application/octet-stream",
+                        "project": bundle.get("project", "未分类"), "remark": "", "tags": tags,
+                        "status": "ready", "media": {**media, "extension": Path(image_name).suffix.casefold()},
+                        "preview_key": preview_key, "created_by": bundle["created_by"],
+                        "created_at": timestamp, "updated_at": timestamp, "archived_at": None,
+                        "import_source": {"bundle_asset_id": bundle_id, "entry": entry,
+                                          "key": f"{bundle_id}:{entry}"},
+                    })
+                except Exception:
+                    for key in (object_key, preview_key):
+                        try:
+                            storage.remove_object(MINIO_BUCKET, key)
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    image_path.unlink(missing_ok=True)
+                    preview_path.unlink(missing_ok=True)
+                imported += 1
+                if job_id and imported % 25 == 0:
+                    database.jobs.update_one({"id": job_id}, {"$set": {
+                        "progress": 10 + int(imported / len(entries) * 80), "updated_at": utcnow(),
+                    }})
+        return {"detected": True, "annotation_format": "目录标签", "image_count": imported,
+                "tagged_image_count": imported, "annotation_count": 0, "relation_count": 0,
+                "pair_count": 0, "unmatched_count": 0, "conflict_count": 0}
+    except Exception:
+        _rollback_bundle(bundle_id)
+        raise
+
+
 def inspect_supported_bundle(path: Path) -> dict:
     image_suffixes = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
     with zipfile.ZipFile(path) as archive:
@@ -535,6 +646,10 @@ def inspect_supported_bundle(path: Path) -> dict:
         if len(detected_formats) > 1:
             raise ValueError("压缩包包含多种标注格式，请分别上传")
         if not detected_formats:
+            directory_entries = directory_image_entries(archive, image_suffixes)
+            if directory_entries:
+                return {"detected": True, "images": list(directory_entries), "documents": [],
+                        "format": "目录标签", "directory_entries": directory_entries}
             return {"detected": False, "images": images, "documents": [], "format": None}
         return {
             "detected": True,
@@ -545,11 +660,13 @@ def inspect_supported_bundle(path: Path) -> dict:
         }
 
 
-def import_cvat_annotation_bundle(path: Path, bundle: dict) -> dict:
+def import_cvat_annotation_bundle(path: Path, bundle: dict, job_id: str | None = None) -> dict:
     manifest = inspect_supported_bundle(path)
     if not manifest["detected"]:
         return {"detected": False, "image_count": 0, "annotation_count": 0, "relation_count": 0}
     bundle_id = bundle["id"]
+    if manifest["format"] == "目录标签":
+        return import_directory_tag_bundle(path, bundle, manifest["directory_entries"], job_id)
     try:
         if manifest["format"] == "YOLO":
             return import_cvat_yolo_bundle(path, bundle)
@@ -805,7 +922,7 @@ def process_asset(job_id: str, asset_id: str) -> None:
                     media.update(annotation_metadata(source_path))
                     preview_key = yolo_preview(source_path, asset_id)
                 elif asset["type"] == "image_annotation":
-                    bundle_import = import_cvat_annotation_bundle(source_path, asset)
+                    bundle_import = import_cvat_annotation_bundle(source_path, asset, job_id)
                     if not bundle_import["detected"]:
                         raise ValueError("压缩包中未识别到支持的图片标注格式")
 

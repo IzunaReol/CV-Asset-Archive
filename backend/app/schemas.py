@@ -53,6 +53,7 @@ class VisibleJobType(StrEnum):
     EXPORT = "export"
     DATASET_EXPORT = "dataset_export"
     TRASH_EMPTY = "trash_empty"
+    ANNOTATION_LINK = "annotation_link"
 
 
 class JobState(StrEnum):
@@ -138,6 +139,7 @@ class AssetSelectionCreate(BaseModel):
     asset_type: list[AssetType] = Field(default_factory=list)
     match: Literal["all", "any"] = "all"
     tag: list[str] = Field(default_factory=list, max_length=30)
+    exclude_dataset_id: str | None = Field(default=None, max_length=80)
 
 
 class RelationCreate(BaseModel):
@@ -161,6 +163,18 @@ class RelationBatchRequest(BaseModel):
 class AnnotationMatchPreviewRequest(BaseModel):
     image_ids: list[str] = Field(default_factory=list, max_length=5000)
     annotation_ids: list[str] = Field(default_factory=list, max_length=5000)
+    diagnostic_limit: int | None = Field(default=None, ge=1, le=500)
+    unlinked_only: bool = False
+
+
+class AnnotationLinkPair(BaseModel):
+    source_id: str = Field(min_length=1, max_length=80)
+    target_id: str = Field(min_length=1, max_length=80)
+
+
+class AnnotationLinkJobRequest(BaseModel):
+    submission_id: str = Field(pattern=r"^[a-f0-9]{32}:[0-9]{1,6}$")
+    pairs: list[AnnotationLinkPair] = Field(min_length=1, max_length=30000)
 
 
 class RevokeRelationRequest(BaseModel):
@@ -243,6 +257,11 @@ class DatasetAutoSplitRequest(BaseModel):
         if not values or any(value < 0 or value > 10000 for value in values) or not any(values):
             raise ValueError("至少一个分配比例必须大于零")
         return self
+
+
+class DatasetTagSplitRequest(BaseModel):
+    tag_key: str = Field(min_length=1, max_length=50)
+    preview_token: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class DatasetRestoreRequest(BaseModel):

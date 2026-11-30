@@ -66,7 +66,8 @@ async function request<T>(path: string, init: RequestInit = {}, retry = true, tr
   let response: Response
   try {
     response = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials:'include' })
-  } catch {
+  } catch (error) {
+    if (init.signal?.aborted) throw error
     if ((init.method || 'GET') === 'GET' && transientRetry) {
       await new Promise(resolve => setTimeout(resolve, 800))
       return request<T>(path, init, retry, false)
@@ -129,7 +130,7 @@ export const api = {
     if (tokens) await request('/auth/logout', {method:'POST', body:'{}'}).catch(() => undefined)
     saveTokens(null)
   },
-  assets: (params:URLSearchParams) => request<{items:any[];total:number;next_cursor?:string|null}>(`/assets?${params}`),
+  assets: (params:URLSearchParams, signal?:AbortSignal) => request<{items:any[];total:number;next_cursor?:string|null}>(`/assets?${params}`, {signal}),
   modelOptions: (q:string, page:number, pageSize=50) => request<{items:Array<{id:string;name:string;remark?:string}>;total:number}>(`/assets/model-options?${new URLSearchParams({q,page:String(page),page_size:String(pageSize)})}`),
   createAssetSelection: (body:Record<string,unknown>) => request<{selection_id:string;total:number}>('/assets/selection-sets', {method:'POST',body:JSON.stringify(body)}),
   assetStats: () => request<AssetStats>('/assets/stats'),
@@ -162,8 +163,12 @@ export const api = {
   relation: (id:string) => request<any>(`/relations/${id}`),
   relationGraph: (id:string) => request<RelationGraph>(`/relations/graph/${encodeURIComponent(id)}?depth=4&member_limit=500`),
   previewRelations: (body:Record<string, unknown>) => request<any>('/relations/preview', {method:'POST',body:JSON.stringify(body)}),
-  previewAnnotationMatches: (body:Record<string, unknown>) => request<any>('/relations/annotation-match-preview', {method:'POST',body:JSON.stringify(body)}),
+  previewAnnotationMatches: (body:Record<string, unknown>, signal?:AbortSignal) => request<any>('/relations/annotation-match-preview', {method:'POST',body:JSON.stringify(body),signal}),
   createRelations: (body:Record<string, unknown>) => request<any>('/relations/batch', {method:'POST',body:JSON.stringify(body)}),
+  queueAnnotationLinks: (submissionId:string, pairs:{source_id:string;target_id:string}[]) =>
+    request<{id:string;state:string}>('/relations/annotation-link-jobs', {
+      method:'POST',body:JSON.stringify({submission_id:submissionId,pairs}),
+    }),
   revokeRelation: (id:string, reason:string) => request<any>(`/relations/${id}/revoke`, {method:'POST',body:JSON.stringify({reason})}),
   previewRevokeRelation: (id:string) => request<any>(`/relations/${id}/revoke-preview`),
   collections: () => request<any>('/collections'),
@@ -184,6 +189,8 @@ export const api = {
   renameDatasetCategory: (id:string,key:string,name:string) => request<any>(`/datasets/${id}/categories/${encodeURIComponent(key)}`,{method:'PATCH',body:JSON.stringify({name})}),
   deleteDatasetCategory: (id:string,key:string) => request<any>(`/datasets/${id}/categories/${encodeURIComponent(key)}`,{method:'DELETE'}),
   previewAutoSplit: (id:string, ratios:Record<string,number>, custom=false) => request<any>(`/datasets/${id}/auto-split/preview`, {method:'POST',body:JSON.stringify(custom?{ratios}:{...ratios})}),
+  previewTagSplit: (id:string, tagKey:string) => request<any>(`/datasets/${id}/auto-split/by-tag/preview`, {method:'POST',body:JSON.stringify({tag_key:tagKey})}),
+  applyTagSplit: (id:string, tagKey:string, previewToken:string) => request<any>(`/datasets/${id}/auto-split/by-tag`, {method:'POST',body:JSON.stringify({tag_key:tagKey,preview_token:previewToken})}),
   applyAutoSplit: (id:string, ratios:Record<string,number>, previewToken:string, custom=false) => request<any>(`/datasets/${id}/auto-split`, {method:'POST',body:JSON.stringify(custom?{ratios,preview_token:previewToken}:{...ratios,preview_token:previewToken})}),
   datasetMemberStatus: (id:string, assetIds:string[]) => request<{existing_ids:string[]}>(`/datasets/${id}/members/status`, {method:'POST',body:JSON.stringify({asset_ids:assetIds})}),
   addDatasetMembers: (id:string, body:Record<string,unknown>) => request<any>(`/datasets/${id}/members`, {method:'POST',body:JSON.stringify(body)}),
@@ -195,7 +202,7 @@ export const api = {
   addDatasetModel: (id:string, body:Record<string,unknown>) => request<any>(`/datasets/${id}/models`, {method:'POST',body:JSON.stringify(body)}),
   updateDatasetModelRemark: (id:string, relationId:string, remark:string) => request<any>(`/datasets/${id}/models/${relationId}`, {method:'PATCH',body:JSON.stringify({remark})}),
   removeDatasetModel: (id:string, relationId:string) => request<any>(`/datasets/${id}/models/${relationId}`, {method:'DELETE'}),
-  datasetPublicationQuality: (id:string) => request<any>(`/datasets/${id}/publication-quality`),
+  datasetPublicationQuality: (id:string, issueLimit?:number) => request<any>(`/datasets/${id}/publication-quality${issueLimit ? `?issue_limit=${issueLimit}` : ''}`),
   publishDatasetVersion: (id:string, version:string, releaseNote:string, qualityToken:string, acknowledgeWarnings:boolean) => request<any>(`/datasets/${id}/versions`, {method:'POST',body:JSON.stringify({version,release_note:releaseNote,quality_token:qualityToken,acknowledge_warnings:acknowledgeWarnings})}),
   compareDatasetVersions: (id:string, fromId:string, toId:string) => request<any>(`/datasets/${id}/compare?from_version_id=${encodeURIComponent(fromId)}&to_version_id=${encodeURIComponent(toId)}`),
   restoreDatasetVersion: (id:string, versionId:string) => request<any>(`/datasets/${id}/restore`, {method:'POST',body:JSON.stringify({version_id:versionId})}),
@@ -258,5 +265,5 @@ export const api = {
     projects.forEach(project => params.append('projects', project))
     return request<any>(`/projects/overview?${params}`)
   },
-  globalSearch: (q:string) => request<any>(`/system/search?q=${encodeURIComponent(q)}`),
+  globalSearch: (q:string, signal?:AbortSignal) => request<any>(`/system/search?q=${encodeURIComponent(q)}`, {signal}),
 }

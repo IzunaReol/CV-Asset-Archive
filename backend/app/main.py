@@ -92,6 +92,8 @@ async def lifespan(_: FastAPI):
     export_size_task = asyncio.create_task(backfill_export_sizes())
     pending_job_task = asyncio.create_task(dispatch_pending_upload_jobs())
     stale_job_task = asyncio.create_task(recover_stale_jobs())
+    annotation_link_stop = asyncio.Event()
+    annotation_link_task = asyncio.create_task(relations.consume_annotation_link_jobs(annotation_link_stop))
     try:
         yield
     finally:
@@ -99,13 +101,12 @@ async def lifespan(_: FastAPI):
         export_size_task.cancel()
         pending_job_task.cancel()
         stale_job_task.cancel()
-        try:
-            await asyncio.gather(cleanup_task, export_size_task, pending_job_task, stale_job_task)
-        except asyncio.CancelledError:
-            pass
+        annotation_link_stop.set()
+        await asyncio.gather(cleanup_task, export_size_task, pending_job_task, stale_job_task, return_exceptions=True)
+        await annotation_link_task
 
 
-app = FastAPI(title="CV Archive API", version="2.3.0", lifespan=lifespan)
+app = FastAPI(title="CV Archive API", version="2.3.1", lifespan=lifespan)
 app.add_exception_handler(AppError, app_error_handler)
 app.add_middleware(
     CORSMiddleware,

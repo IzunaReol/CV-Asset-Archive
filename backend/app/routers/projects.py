@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Query
 
 from ..database import db
+from ..dataset_summary import current_member_totals
 from ..dependencies import ProjectOverviewReadUser
 from ..errors import AppError
 from ..permissions import effective_menu_permissions
@@ -66,19 +67,11 @@ async def project_overview(
         dataset_by_id = {item["id"]: item for item in datasets}
         result["summary"]["dataset_count"] = len(datasets)
         if dataset_by_id:
-            grouped_cursor = await db.dataset_memberships.aggregate([
-                {"$match": {"dataset_id": {"$in": list(dataset_by_id)}}},
-                {"$lookup": {"from": "assets", "localField": "asset_id", "foreignField": "id", "as": "asset"}},
-                {"$unwind": "$asset"},
-                {"$match": {"asset.archived_at": None}},
-                {"$group": {"_id": {"dataset_id": "$dataset_id", "type": "$asset.type"}, "count": {"$sum": 1}}},
-            ])
-            grouped = await grouped_cursor.to_list(length=None)
-            for row in grouped:
-                dataset_id = row["_id"]["dataset_id"]
+            totals = await current_member_totals(db, list(dataset_by_id))
+            for dataset_id, metrics in totals.items():
                 counts = counts_by_dataset.setdefault(dataset_id, _asset_counts([]))
-                asset_type = row["_id"]["type"]
-                counts[asset_type if asset_type in counts else "other"] += row["count"]
+                for asset_type, value in metrics.items():
+                    counts[asset_type if asset_type in counts else "other"] += value["count"]
     datasets_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for dataset in datasets:
         for project in set(dataset.get("projects") or []).intersection(selected):

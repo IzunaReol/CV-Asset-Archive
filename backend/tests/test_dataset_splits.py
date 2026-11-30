@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from app.dataset_splits import allocation_preview, split_of
 from app.errors import AppError
 from app.routers import datasets
-from app.schemas import DatasetAutoSplitRequest, DatasetSplitUpdate
+from app.schemas import DatasetAutoSplitRequest, DatasetSplitUpdate, DatasetTagSplitRequest
 
 
 def test_old_membership_is_unassigned_and_ratios_are_validated():
@@ -148,25 +148,105 @@ async def test_custom_auto_split_rejects_stale_category_ratios(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_tag_split_previews_without_writing_and_applies_on_confirmation(monkeypatch):
+    dataset = {"id": "dataset", "classification_rule": "custom", "custom_categories": {"old": "原分类"}}
+    images = [{"id": "a", "split": "old"}, {"id": "b", "split": "unassigned"},
+              {"id": "c", "split": "unassigned"}, {"id": "d", "split": "old"}]
+    tags = [{"id": "a", "tags": {"subject": ["猫"]}}, {"id": "b", "tags": {"subject": ["狗"]}},
+            {"id": "c", "tags": {"subject": ["猫", "狗"]}}, {"id": "d", "tags": {}}]
+    class Cursor:
+        async def to_list(self, length):
+            return tags
+    assets = SimpleNamespace(find=lambda *args: Cursor())
+    memberships = SimpleNamespace(update_many=AsyncMock())
+    collections = SimpleNamespace(tag_definitions=SimpleNamespace(find_one=AsyncMock(return_value={"key": "subject", "name": "主体分类", "values": ["猫", "狗"]})),
+                                  assets=assets, dataset_memberships=memberships,
+                                  datasets=SimpleNamespace(update_one=AsyncMock()))
+    monkeypatch.setattr(datasets, "db", collections)
+    monkeypatch.setattr(datasets, "_get_dataset", AsyncMock(return_value=dataset))
+    monkeypatch.setattr(datasets, "_split_images", AsyncMock(return_value=images))
+    monkeypatch.setattr(datasets, "record_audit", AsyncMock())
+    body = DatasetTagSplitRequest(tag_key="subject")
+    preview = await datasets.preview_tag_split("dataset", body, {"id": "user"})
+    assert preview["matched_count"] == 2
+    assert preview["ambiguous_count"] == preview["missing_count"] == 1
+    assert set(preview["new_categories"].values()) == {"猫", "狗"}
+    collections.datasets.update_one.assert_not_awaited()
+    memberships.update_many.assert_not_awaited()
+    with pytest.raises(AppError) as stale:
+        await datasets.apply_tag_split.__wrapped__("dataset", DatasetTagSplitRequest(tag_key="subject", preview_token="x" * 64), SimpleNamespace(), {"id": "user"})
+    assert stale.value.code == "DATASET_SPLIT_CHANGED"
+    result = await datasets.apply_tag_split.__wrapped__("dataset", DatasetTagSplitRequest(tag_key="subject", preview_token=preview["token"]), SimpleNamespace(state=SimpleNamespace(request_id="req")), {"id": "user"})
+    assert result["matched_count"] == 2
+    assert memberships.update_many.await_count == 2
+    assert set(collections.datasets.update_one.await_args.args[1]["$set"]["custom_categories"].values()) == {"原分类", "猫", "狗"}
+
+
+@pytest.mark.asyncio
 async def test_member_list_accepts_multiple_split_filters(monkeypatch):
     class Cursor:
         def __init__(self, rows):
             self.rows = rows
 
+        def sort(self, *args):
+            return self
+
+        def skip(self, *args):
+            return self
+
+        def limit(self, *args):
+            return self
+
         async def to_list(self, length):
             return self.rows
 
-    aggregate = AsyncMock(side_effect=[Cursor([{"count": 2}]), Cursor([{"id": "train-image", "type": "image"}, {"id": "test-image", "type": "image"}])])
+    membership_find = Mock(return_value=Cursor([{"asset_id": "train-image"}, {"asset_id": "test-image"}]))
+    def find(*args):
+        return Cursor([{"id": "train-image", "type": "image"}, {"id": "test-image", "type": "image"}])
     monkeypatch.setattr(datasets, "_get_dataset", AsyncMock(return_value={"id": "dataset"}))
-    monkeypatch.setattr(datasets, "db", SimpleNamespace(dataset_memberships=SimpleNamespace(aggregate=aggregate)))
+    monkeypatch.setattr(datasets, "db", SimpleNamespace(dataset_memberships=SimpleNamespace(find=membership_find), assets=SimpleNamespace(find=find, count_documents=AsyncMock(return_value=2))))
     result = await datasets.list_members("dataset", {}, page=1, page_size=50, q="", asset_type=[], tag=[], match="all", no_tags=False, ids_only=True, split=["train", "test"])
     assert result["total"] == 2
     assert [item["id"] for item in result["items"]] == ["train-image", "test-image"]
     assert [item["type"] for item in result["items"]] == ["image", "image"]
-    first_pipeline = aggregate.await_args_list[0].args[0]
-    assert first_pipeline[1] == {"$match": {"split": {"$in": ["test", "train"]}}}
-    assert {"type": "image", "dataset_split": {"$in": ["test", "train"]}} in first_pipeline[6]["$match"]["$and"]
+    assert membership_find.call_args.args == ({"dataset_id": "dataset", "split": {"$in": ["test", "train"]}}, {"asset_id": 1})
 
     with pytest.raises(AppError) as error:
         await datasets.list_members("dataset", {}, page=1, page_size=50, q="", asset_type=[], tag=[], match="all", no_tags=False, ids_only=True, split=["invalid"])
     assert error.value.code == "INVALID_SPLIT_FILTER"
+
+
+@pytest.mark.asyncio
+async def test_member_list_uses_indexed_assets_and_restores_page_split(monkeypatch):
+    class Cursor:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def sort(self, *args):
+            return self
+
+        def skip(self, *args):
+            return self
+
+        def limit(self, *args):
+            return self
+
+        async def to_list(self, length):
+            return self.rows
+
+    members = SimpleNamespace(find=lambda *args: Cursor([{"asset_id": "image", "split": "val"}, {"asset_id": "video"}]))
+    assets = SimpleNamespace(
+        count_documents=AsyncMock(return_value=2),
+        find=lambda *args: Cursor([
+            {"id": "image", "type": "image", "name": "one.jpg", "size": 1},
+            {"id": "video", "type": "video", "name": "two.mp4", "size": 2},
+        ]),
+    )
+    relations = SimpleNamespace(distinct=AsyncMock(return_value=["image"]))
+    monkeypatch.setattr(datasets, "_get_dataset", AsyncMock(return_value={"id": "dataset"}))
+    monkeypatch.setattr(datasets, "db", SimpleNamespace(dataset_memberships=members, assets=assets, relations=relations))
+    result = await datasets.list_members("dataset", {}, page=1, page_size=50, q="", asset_type=[], tag=[], match="all", no_tags=False, ids_only=False, split=[])
+    assert result["total"] == 2
+    assert [(item["id"], item["dataset_split"], item["has_annotation"]) for item in result["items"]] == [
+        ("image", "val", True), ("video", None, False),
+    ]

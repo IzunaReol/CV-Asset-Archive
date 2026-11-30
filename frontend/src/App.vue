@@ -201,6 +201,9 @@ const remarkDraft = ref('')
 const remarkSaving = ref(false)
 const revokeReason = ref('')
 const relationWorkflow = ref<'auto'|'model'>('auto')
+const autoRelationLoading = ref(false)
+let autoRelationRequest: AbortController | null = null
+let autoRelationSubmission = ''
 const relationPickerOpen = ref(false)
 const relationPickerItems = ref<any[]>([])
 const relationPickerQuery = ref('')
@@ -517,7 +520,7 @@ function setPage(next: Page) {
   page.value = next
   detailId.value = null; detailAsset.value = null
   relationDetailId.value = null; relationDetailData.value = null; revokeReason.value = ''
-  if (next === 'library') void Promise.all([loadAssets(), loadTags(), loadFormats()])
+  if (next === 'library') void Promise.all([loadAssets(), loadFormats()])
   if (next === 'datasets') void loadTags()
   if (next === 'relations') { void loadRelations(); void loadRelationDatasets() }
   if (next === 'downloads') { void loadJobs(); startJobPolling() }
@@ -531,7 +534,7 @@ function setPage(next: Page) {
 
 async function loadCurrentPage() {
   if (page.value === 'overview') return
-  else if (page.value === 'library') await Promise.all([loadAssets(), loadTags(), loadFormats()])
+  else if (page.value === 'library') await Promise.all([loadAssets(), loadFormats()])
   else if (page.value === 'datasets') await loadTags()
   else if (page.value === 'relations') await Promise.all([loadRelations(), loadRelationDatasets()])
   else if (page.value === 'downloads') { await loadJobs(); startJobPolling() }
@@ -1217,7 +1220,7 @@ function uploadTypeStatus(file:File) {
   const detected = detectAssetType(file)
   const selected = resolvedUploadType(file)
   if (!selected) return '类型未识别'
-  if (selected === 'image_annotation') return '上传后会解压并创建关联关系'
+  if (selected === 'image_annotation') return '支持图片与标注配对，或按图片目录匹配已有标签值'
   return detected === selected ? `自动识别为${uploadTypeLabels[selected]}` : `已调整为${uploadTypeLabels[selected]}`
 }
 async function removeUploadFile(file:File) {
@@ -1321,7 +1324,7 @@ async function performUpload(nameConflict:'reject'|'overwrite'|'rename') {
       notify(`已上传 ${result.succeeded} 个，失败 ${result.failed.length} 个`, 'error')
     } else {
       uploadOpen.value = false; uploadFiles.value = []; uploadTypeOverrides.value = {}; uploadTags.value={}; uploadConflictResult.value = null
-      notify(result.hasDatasetPackage ? `已上传 ${result.succeeded} 个文件，数据集包正在解压并建立关联` : `已上传 ${result.succeeded} 个文件，正在生成预览`)
+      notify(result.hasDatasetPackage ? `已上传 ${result.succeeded} 个文件，压缩包正在后台导入` : `已上传 ${result.succeeded} 个文件，正在生成预览`)
     }
     await loadAssets()
   } catch (error) { uploadError.value = error instanceof Error ? error.message : '批量上传失败' }
@@ -1425,9 +1428,38 @@ async function confirmAssetExport() {
   finally { exportBusy.value = false }
 }
 
+watch([page, relationWorkflow, () => currentUser.value?.id], () => {
+  if (autoRelationRequest) closeRelationPreview()
+})
+
+function closeRelationPreview() {
+  if (relationSubmitting.value) return
+  autoRelationRequest?.abort()
+  relationPreviewOpen.value = false
+}
+
 async function previewAutoRelations() {
-  try { relationPreview.value=await api.previewAnnotationMatches({}); relationPreviewKind.value='auto'; relationPreviewOpen.value=true }
-  catch(error){ notifyError(error instanceof Error?error.message:'自动匹配预览失败') }
+  if (autoRelationLoading.value || relationPreviewOpen.value || relationSubmitting.value) return
+  const request = new AbortController()
+  autoRelationRequest = request
+  autoRelationLoading.value = true
+  relationPreview.value = null
+  relationPreviewKind.value = 'auto'
+  relationPreviewOpen.value = true
+  try {
+    const result = await api.previewAnnotationMatches({ diagnostic_limit:100, unlinked_only:true }, request.signal)
+    if (request.signal.aborted) return
+    relationPreview.value = result
+    autoRelationSubmission = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+  } catch (error) {
+    if (!request.signal.aborted) {
+      relationPreviewOpen.value = false
+      notifyError(error instanceof Error ? error.message : '自动匹配预览失败')
+    }
+  } finally {
+    autoRelationRequest = null
+    autoRelationLoading.value = false
+  }
 }
 
 async function resetRelationHistoryFilters() {
@@ -1526,14 +1558,17 @@ function closeRelationDetail() {
 function closeTopDialog() {
   if (permissionImpactOpen.value && !permissionImpactBusy.value) return closePermissionImpact()
   if (mediaViewerOpen.value) return closeMediaViewer()
+  if (confirmOpen.value) {
+    if (!confirmBusy.value) cancelConfirmation()
+    return
+  }
   if (modelParametersAssetId.value) { modelParametersDialog.value?.requestClose(); return }
   if (activeAsset.value) return closeAssetDetail()
   if (activeRelation.value) return closeRelationDetail()
-  if (relationPreviewOpen.value && !relationSubmitting.value) { relationPreviewOpen.value=false; return }
+  if (relationPreviewOpen.value) { closeRelationPreview(); return }
   if (relationPickerOpen.value) { relationPickerOpen.value=false; return }
   if (formatOpen.value) { formatOpen.value=false; return }
   if (userOpen.value) { userOpen.value=false; return }
-  if (confirmOpen.value && !confirmBusy.value) return cancelConfirmation()
   if (tagOpen.value) { tagOpen.value=false; return }
   if (savedViewOpen.value) { savedViewOpen.value=false; return }
   if (batchResultOpen.value) { batchResultOpen.value=false; return }
@@ -1568,17 +1603,24 @@ async function changeRelationDataset() {
 }
 
 async function confirmRelationPreview() {
+  if (relationSubmitting.value || autoRelationLoading.value) return
   const ready=relationPreview.value?.ready || []
   if(!ready.length){ notifyError('没有可以建立的关系'); return }
   relationSubmitting.value=true
   try {
-    const relations=relationPreviewKind.value==='auto' ? ready.map((item:any)=>({source_id:String(item.source.id),target_id:String(item.target.id),relation_type:'annotates',provenance:{source:'filename-match'}})) : ready.map((item:any)=>item.relation)
-    const batches=relationPreviewKind.value==='auto' ? Array.from({length:Math.ceil(relations.length/5000)},(_,index)=>relations.slice(index*5000,(index+1)*5000)) : [relations]
-    const results=[]
-    for(const batch of batches) results.push(await api.createRelations({relations:batch}))
-    const succeeded=results.flatMap((result:any)=>result.succeeded||[])
-    const failed=results.flatMap((result:any)=>result.failed||[])
-    notify(relationPreviewKind.value==='auto' ? `本次 ${succeeded.length} 组图片与标注自动关联成功` : `已建立 ${succeeded.length} 条关系，${failed.length} 条未建立`)
+    if (relationPreviewKind.value === 'auto') {
+      const pairs = ready.map((item:any) => ({source_id:String(item.source.id),target_id:String(item.target.id)}))
+      const batchSize = 30000
+      for (let offset = 0; offset < pairs.length; offset += batchSize) {
+        await api.queueAnnotationLinks(`${autoRelationSubmission}:${offset / batchSize}`, pairs.slice(offset, offset + batchSize))
+      }
+      relationPreviewOpen.value = false
+      notify(canViewMenu('downloads') ? '正在后台关联标注，可在任务中心查看进度' : '正在后台关联标注，可离开当前页面')
+      if (canViewMenu('downloads')) void loadJobs()
+      return
+    }
+    const result = await api.createRelations({relations:ready.map((item:any)=>item.relation)})
+    notify(`已建立 ${result.succeeded.length} 条关系，${result.failed.length} 条未建立`)
     relationPreviewOpen.value=false
     if(relationWorkflow.value==='model') relationVersionId.value=''
     await loadRelations()
@@ -2235,12 +2277,12 @@ async function revokeActiveRelation() {
             <div v-if="selectedCount" class="batch-bar"><b>已选 {{ selectedCount }} 项</b><button v-if="can('asset_delete')" class="batch-delete" @click="deleteSelectedAssets">删除</button><button v-if="can('asset_edit')" @click="openBatchTag('library','remove')">删除标签</button><button v-if="can('asset_edit')" @click="openBatchTag('library','add')">添加标签</button><button v-if="can('dataset_create_edit')" @click="collectionOpen=true">创建数据集</button><button v-if="can('relation_manage')&&!selectedSetId" @click="setPage('relations')">建立关系</button><button v-if="can('export_create')" :disabled="exportBusy" @click="exportSelected">导出</button></div>
 
             <div v-if="demoState === 'loading'" class="state-panel"><div class="spinner"></div><b>正在加载素材</b><p>正在获取筛选结果和预览信息…</p></div>
-            <div v-else-if="demoState === 'error'" class="state-panel error-state"><span>!</span><b>素材加载失败</b><p>服务暂时不可用，请检查连接后重试。</p><button @click="demoState='normal'">重新加载</button></div>
+            <div v-else-if="demoState === 'error'" class="state-panel error-state"><span>!</span><b>素材加载失败</b><p>服务暂时不可用，请检查连接后重试。</p><button @click="loadAssets">重新加载</button></div>
             <div v-else-if="demoState === 'forbidden'" class="state-panel"><span>⌾</span><b>没有查看权限</b><p>当前角色不能访问该项目，请联系管理员授权。</p><button @click="setPage('admin')">查看我的角色</button></div>
             <div v-else-if="filtered.length && demoState !== 'empty' && libraryView==='cards'" class="asset-grid">
               <article v-for="asset in filtered" :key="asset.id" class="asset-card" :class="{ selected: isAssetSelected(asset.id) }">
                 <button class="asset-preview" :style="{ background: asset.tone }" @click="openAsset(asset)">
-                  <img v-if="canDisplayMediaPreview(asset)" :src="asset.preview_url!" :alt="asset.name" />
+                  <img v-if="canDisplayMediaPreview(asset)" :src="asset.preview_url!" :alt="asset.name" loading="lazy" decoding="async" />
                   <span v-if="asset.type==='视频' && canDisplayMediaPreview(asset)" class="play-badge">▶</span>
                   <span v-if="!canDisplayMediaPreview(asset)" class="visual-code">{{ asset.type === '图片' ? 'IMG' : asset.type === '视频' ? 'VIDEO' : asset.type === '模型' ? 'MODEL' : 'DATA' }}</span>
                   <small>{{ asset.mark }}</small>
@@ -2263,7 +2305,7 @@ async function revokeActiveRelation() {
       <template v-else-if="page === 'relations'">
         <section class="page-head"><div><h1>关联关系</h1></div></section>
         <div v-if="can('relation_manage')" class="relation-workflow-tabs"><button :class="{active:relationWorkflow==='auto'}" @click="relationWorkflow='auto'">图片与标注</button><button :class="{active:relationWorkflow==='model'}" @click="relationWorkflow='model'">数据集与模型</button></div>
-        <section v-if="can('relation_manage')&&relationWorkflow==='auto'" class="auto-relation-guide"><div><h2>创建图片与标注关联关系</h2><p>根据名称相同自动关联的规则去匹配系统内未存在关联关系的图片与标注</p></div><button class="primary" @click="previewAutoRelations">自动关联</button></section>
+        <section v-if="can('relation_manage')&&relationWorkflow==='auto'" class="auto-relation-guide"><div><h2>创建图片与标注关联关系</h2><p>仅检索尚未关联图片的标注，并按文件名或标注内的图片引用匹配。</p></div><button class="primary" :disabled="autoRelationLoading" :aria-busy="autoRelationLoading" @click="previewAutoRelations">{{autoRelationLoading ? '正在匹配…' : '自动关联'}}</button></section>
         <section v-else-if="can('relation_manage')&&relationWorkflow==='model'" class="relation-builder">
           <article><div class="relation-step-head"><div><span>第 1 步</span><h2>选择模型</h2></div><button v-if="selectedModel" type="button" @click="resetRelationModel">重置</button></div><div class="drop-zone"><b>{{selectedModel?.name||'尚未选择模型'}}</b><small v-if="!selectedModel">只展示模型类型素材</small><button @click="openAdvancedRelationPicker('model')">{{selectedModel?'更换模型':'选择模型'}}</button></div></article>
           <div class="relation-arrow"><b>数据集版本</b><span>→</span></div>
@@ -2327,7 +2369,7 @@ async function revokeActiveRelation() {
       <button class="close" @click="closeAssetDetail">×</button>
       <div class="detail-preview annotation-preview" :class="{'media-detail':activeAsset.type==='图片'||activeAsset.type==='视频'}" :style="[{background:activeAsset.tone},detailMediaStyle]"><img v-if="activeAsset.type==='图片' && (activeAsset.download_url||activeAsset.preview_url)" :src="activeAsset.download_url||activeAsset.preview_url" :alt="activeAsset.name" title="点击查看原图" @click="openMediaViewer" /><video v-else-if="activeAsset.type==='视频' && activeAsset.download_url" :src="activeAsset.download_url" :poster="activeAsset.preview_url" preload="metadata" title="点击查看原视频" @click="openMediaViewer">当前浏览器不支持播放此视频</video><svg v-if="activeAsset.type==='图片' && activeAnnotationSource?.items?.length" class="annotation-layer" viewBox="0 0 100 100" preserveAspectRatio="none"><g v-for="item in activeAnnotationSource.items" :key="item.id"><polygon v-for="(polygon,index) in item.polygons || []" :key="`${item.id}-${index}`" :points="polygonPoints(polygon)" :fill="annotationColor(item.label)" fill-opacity=".18" :stroke="annotationColor(item.label)" vector-effect="non-scaling-stroke" /><rect :x="item.bbox.x*100" :y="item.bbox.y*100" :width="item.bbox.width*100" :height="item.bbox.height*100" fill="none" :stroke="annotationColor(item.label)" vector-effect="non-scaling-stroke" /><text v-if="item.label&&item.label!=='未命名类别'" :x="item.bbox.x*100" :y="Math.max(3,item.bbox.y*100)" :fill="annotationColor(item.label)" vector-effect="non-scaling-stroke">{{item.label}}{{item.confidence!=null?` ${(item.confidence*100).toFixed(0)}%`:''}}</text></g></svg><b v-if="activeAsset.type!=='图片'&&activeAsset.type!=='视频'">{{activeAsset.type}}</b><span>{{activeAsset.mark}}</span></div>
       <nav class="detail-navigation" aria-label="素材切换"><button :disabled="!hasPreviousAsset" aria-label="上一项素材" @click="openAdjacentAsset(-1)"><span>‹</span> 上一项</button><button :disabled="!hasNextAsset" aria-label="下一项素材" @click="openAdjacentAsset(1)">下一项 <span>›</span></button></nav>
-      <section v-if="activeAsset.type==='图片'" class="annotation-source-panel"><div><b>标注预览</b><small v-if="annotationLoading">正在读取关联标注…</small><small v-else-if="!annotationSources.length">尚未建立图片与标注的对应关系</small><small v-else-if="activeAnnotationSource?.error">{{activeAnnotationSource.error}}</small><small v-else-if="activeAnnotationSource && !activeAnnotationSource.matched">关联标注中未找到当前图片</small><small v-else-if="!activeAnnotationSource?.items?.length">尚未建立图片与标注的对应关系</small><small v-else>{{activeAnnotationSource?.format}} · {{activeAnnotationSource.items.length}} 个标注<span v-if="activeAnnotationSource?.ignored_shapes"> · 已忽略 {{activeAnnotationSource.ignored_shapes}} 个未支持形状</span></small></div><select v-if="annotationSources.length" v-model="selectedAnnotationSourceId"><option v-for="source in annotationSources" :key="source.annotation_asset_id" :value="source.annotation_asset_id">{{source.annotation_name}} · {{source.format || '待识别'}}</option></select></section>
+      <section v-if="activeAsset.type==='图片'" class="annotation-source-panel"><div><b>标注预览</b><small v-if="annotationLoading">正在读取关联标注…</small><small v-else-if="!annotationSources.length">尚未建立图片与标注的对应关系</small><small v-else-if="activeAnnotationSource?.error">{{activeAnnotationSource.error}}</small><small v-else-if="activeAnnotationSource && !activeAnnotationSource.matched">关联标注中未找到当前图片</small><small v-else-if="!activeAnnotationSource?.items?.length">{{activeAnnotationSource?.ignored_shapes ? '已关联标注，暂无支持的形状' : '已关联标注，文件中没有标注形状'}}</small><small v-else>{{activeAnnotationSource?.format}} · {{activeAnnotationSource.items.length}} 个标注<span v-if="activeAnnotationSource?.ignored_shapes"> · 已忽略 {{activeAnnotationSource.ignored_shapes}} 个未支持形状</span></small></div><select v-if="annotationSources.length" v-model="selectedAnnotationSourceId"><option v-for="source in annotationSources" :key="source.annotation_asset_id" :value="source.annotation_asset_id">{{source.annotation_name}} · {{source.format || '待识别'}}</option></select></section>
       <section v-if="activeAsset.datasets?.length" class="annotation-source-panel asset-dataset-panel"><div class="asset-dataset-title"><b>所属数据集</b><small>{{activeAsset.datasets.length}} 个数据集</small></div><div class="asset-dataset-list"><button v-for="dataset in activeAsset.datasets" :key="dataset.id" :title="dataset.name" @click="openAssociatedDataset(dataset.id)"><b>{{dataset.name}}</b><span>{{dataset.versions?.length?dataset.versions.join('、'):'当前数据集'}}</span></button></div></section>
       <h2>{{ activeAsset.name }}</h2>
       <button v-if="can('asset_edit')" type="button" class="detail-add-tag" @click="openBatchTag('detail')">＋ 添加标签</button>
@@ -2406,6 +2448,6 @@ async function revokeActiveRelation() {
     <div v-if="relationPickerOpen" class="modal-stage"><section class="upload-dialog relation-picker-dialog"><button class="close" @click="relationPickerOpen=false">×</button><h2>{{relationPickerContext==='model'?'选择模型':'选择关联素材'}}</h2>
       <div class="relation-picker-layout"><aside class="picker-filters"><label>搜索<input v-model="relationPickerQuery" placeholder="名称或备注" /></label><label v-if="relationPickerContext==='model-target'">资产类型<select v-model="relationPickerType"><option value="">全部类型</option><option value="image">图片</option><option value="video">视频</option><option value="annotation">标注</option><option value="archive">压缩文件</option><option value="collection">数据集</option></select></label><button v-if="relationPickerType!=='collection'" class="untagged-filter picker-untagged-filter" :class="{active:relationPickerNoTags}" @click="relationPickerNoTags=!relationPickerNoTags">无标签</button><div v-if="relationPickerType!=='collection'" class="advanced-head"><div><b>高级筛选条件</b><small>多个条件可组合</small></div><button @click="addPickerRule">＋ 条件</button></div><div v-if="relationPickerType!=='collection'" class="match-mode"><span>符合</span><button :class="{active:relationPickerMatch==='all'}" @click="relationPickerMatch='all'">全部</button><button :class="{active:relationPickerMatch==='any'}" @click="relationPickerMatch='any'">任一</button></div><div v-if="relationPickerType!=='collection'" class="picker-filter-rules"><div v-for="rule in relationPickerRules" :key="rule.id" class="picker-filter-rule"><select v-model="rule.tag" @change="changeRuleTag(rule)"><option v-for="field in filterDefinitions" :key="field.key" :value="field.key">{{field.label}}</option></select><select v-model="rule.operator" @change="changeRuleOperator(rule)"><template v-if="isTimeFilter(rule.tag)"><option value="equals">等于</option><option value="lt">小于</option><option value="gt">大于</option><option value="between">位于</option></template><template v-else><option value="equals">等于</option><option v-if="rule.tag!=='remark'" value="notEquals">不等于</option><option value="contains">包含</option><option value="notContains">不包含</option></template></select><div v-if="isTimeFilter(rule.tag)" class="filter-time-values" :class="{range:rule.operator==='between'}"><input v-model="rule.value" type="datetime-local" step="1" /><span v-if="rule.operator==='between'">至</span><input v-if="rule.operator==='between'" v-model="rule.valueEnd" type="datetime-local" step="1" :min="nextDateTimeValue(rule.value)" /></div><select v-else-if="selectedFilterDefinition(rule.tag)?.values?.length&&!selectedFilterDefinition(rule.tag)?.free_input" v-model="rule.value"><option value="" disabled>请选择</option><option v-for="value in selectedFilterDefinition(rule.tag)?.values" :key="value" :value="value">{{value}}</option></select><input v-else v-model="rule.value" placeholder="请输入值" /><button class="remove-rule" @click="relationPickerRules=relationPickerRules.filter(item=>item.id!==rule.id)">×</button></div></div><button class="apply-filter" @click="applyPickerFilters">应用筛选</button></aside>
       <div class="picker-results"><div v-if="relationPickerContext==='model-target'" class="picker-selection-tools"><b>已选 {{relationPickerSelection.length}} 项</b><button v-if="relationPickerSelection.length" @click="relationPickerSelection=[]">取消选择</button><button @click="selectPickerPage">全选</button><button @click="invertPickerPage">反选</button></div><div v-if="relationPickerContext==='model-target'&&relationPickerSelection.length" class="picker-selected-list"><button v-for="item in relationPickerSelection" :key="item.id" @click="togglePickerItem(item)">{{item.name}} ×</button></div><div v-if="relationPickerLoading" class="picker-empty">正在加载…</div><div v-else-if="relationPickerItems.length" class="picker-list relation-picker-table"><div class="picker-list-head"><span>格式</span><span>名称</span><span>备注</span><span>标签</span><span></span></div><button v-for="item in relationPickerItems" :key="item.id" :class="{selected:relationPickerSelectedIds.includes(String(item.id)),self:isPickerItemSelf(item)}" :disabled="isPickerItemSelf(item)" :title="isPickerItemSelf(item)?'不能选择素材自身':''" @click="togglePickerItem(item)"><span class="picker-format" :title="pickerFormat(item)"><img v-if="['image','video'].includes(item.type)&&item.preview_url" :src="item.preview_url" :alt="item.name" title="点击查看原分辨率文件" @click.stop="openPickerMedia(item)" /><em>{{pickerFormat(item)}}</em></span><b :title="item.name">{{item.name}}</b><small :title="item.remark||'—'">{{item.remark||'—'}}</small><small :title="pickerTagsText(item)">{{pickerTagsText(item)}}</small><i>{{isPickerItemSelf(item)?'不可选':relationPickerSelectedIds.includes(String(item.id))?'✓':'○'}}</i></button></div><div v-else class="picker-empty">没有匹配的素材</div><div class="picker-pagination"><span>共 {{relationPickerTotal}} 项</span><label>每页 <select v-model="relationPickerPageSize" @change="relationPickerPage=1;loadRelationPicker()"><option :value="20">20</option><option :value="50">50</option><option :value="100">100</option><option :value="200">200</option><option :value="0">全部</option></select></label><button :disabled="relationPickerPage===1" @click="relationPickerPage--;loadRelationPicker()">‹</button><b>第 {{relationPickerPage}} / {{relationPickerPages}} 页</b><button :disabled="relationPickerPage===relationPickerPages" @click="relationPickerPage++;loadRelationPicker()">›</button></div></div></div><div class="dialog-actions"><button class="secondary" @click="relationPickerOpen=false">取消</button><button class="primary" @click="storePickerSelection">完成选择</button></div></section></div>
-    <div v-if="relationPreviewOpen" class="modal-stage"><section class="upload-dialog relation-preview-dialog" :class="{'is-scrolling':relationPreviewScrolling}" @scroll.passive="showRelationPreviewScrollbar"><button class="close" @click="relationPreviewOpen=false">×</button><h2>{{relationPreviewKind==='auto'?'自动关联结果':'关系预览'}}</h2><p v-if="relationPreviewKind==='auto'" class="auto-match-result">本次共匹配成功 <b>{{relationPreview?.counts?.ready||0}}</b> 组图片与标注，请确认是否建立关联关系。</p><div v-if="relationDatasetEffects.length" class="relation-dataset-effects"><b>当前数据集标注变更</b><p v-for="effect in relationDatasetEffects" :key="effect.dataset_id">{{effect.dataset_name}}：加入 {{effect.added}} 项，移出 {{effect.removed}} 项</p></div><div v-if="relationVersionId&&relationPreview?.ready?.length" class="relation-dataset-effects">所选版本包含 {{relationPreview.ready[0].version_members||0}} 项素材；模型仅关联该版本。</div><div class="preview-summary"><article class="ready"><b>{{relationPreview?.counts?.ready||0}}</b><span>{{relationPreviewKind==='auto'?'匹配成功':'可以建立'}}</span></article><article><b>{{relationPreview?.counts?.existing||0}}</b><span>已存在</span></article><article v-if="relationPreviewKind==='auto'" class="warn"><b>{{(relationPreview?.counts?.image_conflicts||0)+(relationPreview?.counts?.annotation_conflicts||0)}}</b><span>重名冲突</span></article><article class="warn"><b>{{relationPreviewKind==='auto'?(relationPreview?.counts?.unmatched_images||0)+(relationPreview?.counts?.unmatched_annotations||0):relationPreview?.counts?.invalid||0}}</b><span>{{relationPreviewKind==='auto'?'未匹配':'无效关系'}}</span></article></div><div class="preview-groups" :class="{'is-scrolling':relationPreviewScrolling}" @scroll.passive="showRelationPreviewScrollbar"><section v-if="relationPreview?.ready?.length"><h3>{{relationPreviewKind==='auto'?'匹配成功':'可以建立'}}</h3><p v-for="item in relationPreview.ready.slice(0,100)" :key="item.relation?.source_id||item.source.id">{{item.source.name}} → {{item.target.name}}</p></section><section v-if="relationPreview?.existing?.length"><h3>已存在</h3><p v-for="item in relationPreview.existing.slice(0,100)" :key="item.existing_relation_id||item.source.id">{{item.source.name}} → {{item.target.name}}</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.image_conflicts?.length"><h3>图片重名</h3><p v-for="item in relationPreview.image_conflicts" :key="item.stem">{{item.stem}}（{{item.items.length}} 项）</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.annotation_conflicts?.length"><h3>标注重名</h3><p v-for="item in relationPreview.annotation_conflicts" :key="item.stem">{{item.stem}}（{{item.items.length}} 项）</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.unmatched_images?.length"><h3>未匹配图片</h3><p v-for="item in relationPreview.unmatched_images" :key="item.id">{{item.name}}</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.unmatched_annotations?.length"><h3>未匹配标注</h3><p v-for="item in relationPreview.unmatched_annotations" :key="item.id">{{item.name}}</p></section><section v-if="relationPreview?.invalid?.length"><h3>无效或已删除</h3><p v-for="(item,index) in relationPreview.invalid" :key="item.id||index">{{item.source?.name||item.id||item.relation?.source_id}}：{{item.message}}</p></section></div><div class="dialog-actions"><button class="secondary" @click="relationPreviewOpen=false">{{relationPreviewKind==='auto'?'取消':'返回调整'}}</button><button class="primary" :disabled="!relationPreview?.ready?.length||relationSubmitting" @click="confirmRelationPreview">{{relationSubmitting?'正在提交…':relationPreviewKind==='auto'?`确认关联 ${relationPreview?.ready?.length||0} 组`:`确认建立 ${relationPreview?.ready?.length||0} 条关系`}}</button></div></section></div>
+    <div v-if="relationPreviewOpen" class="modal-stage"><section class="upload-dialog relation-preview-dialog" :class="{'is-scrolling':relationPreviewScrolling}" @scroll.passive="showRelationPreviewScrollbar"><button class="close" :disabled="relationSubmitting" aria-label="关闭关联预检" @click="closeRelationPreview">×</button><div v-if="autoRelationLoading" class="state-panel" role="status"><div class="spinner"></div><b>正在匹配未关联的标注…</b></div><template v-else><h2>{{relationPreviewKind==='auto'?'自动关联结果':'关系预览'}}</h2><p v-if="relationPreviewKind==='auto'" class="auto-match-result">本次共匹配成功 <b>{{relationPreview?.counts?.ready||0}}</b> 组图片与标注，请确认是否建立关联关系。各类明细最多展示 100 条，确认时会处理全部匹配项。</p><div v-if="relationDatasetEffects.length" class="relation-dataset-effects"><b>当前数据集标注变更</b><p v-for="effect in relationDatasetEffects" :key="effect.dataset_id">{{effect.dataset_name}}：加入 {{effect.added}} 项，移出 {{effect.removed}} 项</p></div><div v-if="relationVersionId&&relationPreview?.ready?.length" class="relation-dataset-effects">所选版本包含 {{relationPreview.ready[0].version_members||0}} 项素材；模型仅关联该版本。</div><div class="preview-summary"><article class="ready"><b>{{relationPreview?.counts?.ready||0}}</b><span>{{relationPreviewKind==='auto'?'匹配成功':'可以建立'}}</span></article><article><b>{{relationPreview?.counts?.existing||0}}</b><span>已存在</span></article><article v-if="relationPreviewKind==='auto'" class="warn"><b>{{(relationPreview?.counts?.image_conflicts||0)+(relationPreview?.counts?.annotation_conflicts||0)}}</b><span>重名冲突</span></article><article class="warn"><b>{{relationPreviewKind==='auto'?(relationPreview?.counts?.unmatched_images||0)+(relationPreview?.counts?.unmatched_annotations||0):relationPreview?.counts?.invalid||0}}</b><span>{{relationPreviewKind==='auto'?'未匹配':'无效关系'}}</span></article></div><div class="preview-groups" :class="{'is-scrolling':relationPreviewScrolling}" @scroll.passive="showRelationPreviewScrollbar"><section v-if="relationPreview?.ready?.length"><h3>{{relationPreviewKind==='auto'?'匹配成功':'可以建立'}}</h3><p v-for="item in relationPreview.ready.slice(0,100)" :key="item.relation?.source_id||item.source.id">{{item.source.name}} → {{item.target.name}}</p></section><section v-if="relationPreview?.existing?.length"><h3>已存在</h3><p v-for="item in relationPreview.existing.slice(0,100)" :key="item.existing_relation_id||item.source.id">{{item.source.name}} → {{item.target.name}}</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.image_conflicts?.length"><h3>图片重名</h3><p v-for="item in relationPreview.image_conflicts" :key="item.stem">{{item.stem}}（{{item.item_count ?? item.items.length}} 项）</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.annotation_conflicts?.length"><h3>标注重名</h3><p v-for="item in relationPreview.annotation_conflicts" :key="item.stem">{{item.stem}}（{{item.item_count ?? item.items.length}} 项）</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.unmatched_images?.length"><h3>未匹配图片</h3><p v-for="item in relationPreview.unmatched_images" :key="item.id">{{item.name}}</p></section><section v-if="relationPreviewKind==='auto'&&relationPreview?.unmatched_annotations?.length"><h3>未匹配标注</h3><p v-for="item in relationPreview.unmatched_annotations" :key="item.id">{{item.name}}</p></section><section v-if="relationPreview?.invalid?.length"><h3>无效或已删除</h3><p v-for="(item,index) in relationPreview.invalid" :key="item.id||index">{{item.source?.name||item.id||item.relation?.source_id}}：{{item.message}}</p></section></div><div class="dialog-actions"><button class="secondary" :disabled="relationSubmitting" @click="closeRelationPreview">{{relationPreviewKind==='auto'?'取消':'返回调整'}}</button><button class="primary" :disabled="!relationPreview?.ready?.length||relationSubmitting" @click="confirmRelationPreview">{{relationSubmitting?'正在提交…':relationPreviewKind==='auto'?`确认关联 ${relationPreview?.ready?.length||0} 组`:`确认建立 ${relationPreview?.ready?.length||0} 条关系`}}</button></div></template></section></div>
   </div>
 </template>
